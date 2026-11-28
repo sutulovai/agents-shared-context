@@ -53,7 +53,7 @@ return ()=>c.abort()
 await writeFile(path.join(directory, "shared.txt"), "original\n");
 if (scenario === "failed-build" || scenario === "lost-grant")
   await writeFile(path.join(directory, "gradlew"), "#!/bin/sh\necho invoked >> builds\nexit 3\n", { mode: 0o755 });
-if (scenario === "build" || scenario === "veto")
+if (scenario === "build" || scenario === "veto" || scenario === "phantom")
   await writeFile(
     path.join(directory, "gradlew"),
     `#!/bin/sh
@@ -77,6 +77,14 @@ async function snapshot() {
         label: "Fixture",
       })
     ).sessions;
+  } finally {
+    client.disconnect();
+  }
+}
+async function rawRows() {
+  const client = new Redis(redisPort, "127.0.0.1");
+  try {
+    return Object.values(await client.hgetall((await locate(directory)).project)).map((row) => JSON.parse(row));
   } finally {
     client.disconnect();
   }
@@ -136,6 +144,10 @@ const observed = [];
 let peerAdmitted;
 const admitted = new Promise((resolve) => {
   peerAdmitted = resolve;
+});
+let peerAsked;
+const peerReady = new Promise((resolve) => {
+  peerAsked = resolve;
 });
 const server = http.createServer(async (req, res) => {
   try {
@@ -229,7 +241,36 @@ const server = http.createServer(async (req, res) => {
         "patch",
         { patchText: "*** Begin Patch\n*** Update File: shared.txt\n@@\n-owner\n+stolen\n*** End Patch" },
       ];
-    } else if (["build", "failed-build"].includes(scenario) && step === 1) {
+    } else if (scenario === "phantom" && actor === "peer" && step === 1) {
+      const rows = await rawRows();
+      assert.ok(
+        rows.some((p) => Object.values(p.pending).some((l) => l.includes("build:checkout"))),
+        JSON.stringify(rows),
+      );
+      peerAsked();
+      call = ["coord_exclusive", { mode: "work", reason: "After the crash" }];
+    } else if (scenario === "phantom" && actor === "peer" && step === 2) {
+      call = ["coord_share", {}];
+    } else if (scenario === "phantom" && actor === "peer" && step === 3) {
+      const client = new Redis(redisPort, "127.0.0.1");
+      try {
+        await client.hset(
+          (await locate(directory)).project,
+          "ghost",
+          JSON.stringify({
+            token: "ghost-token",
+            label: "Ghost",
+            state: "active",
+            paths: [],
+            kept: {},
+            pending: { stale: [] },
+          }),
+        );
+      } finally {
+        client.disconnect();
+      }
+      call = ["coord_exclusive", { mode: "work", reason: "Despite the phantom" }];
+    } else if (["build", "failed-build", "phantom"].includes(scenario) && step === 1) {
       call = ["shell", { command: "./gradlew test", timeout: 30000 }];
     } else if (scenario === "build" && actor === "owner") {
       // The shell command itself keeps this session busy.
@@ -356,7 +397,7 @@ const extras = ["rollback", "ambiguous-deny"].includes(scenario) ? [vetoPlugin] 
 const pluginEntry = { package: plugin, options: { managed: globalManaged, join: joinMode } };
 if (!globalManaged) {
   pluginEntry.options.port = offlinePort || port;
-  pluginEntry.options.leaseSeconds = scenario === "build" ? 10 : 600;
+  pluginEntry.options.leaseSeconds = scenario === "build" || scenario === "phantom" ? 10 : 600;
 }
 if (globalManaged) {
   await mkdir(path.join(root, "config/opencode"), { recursive: true });
@@ -449,6 +490,48 @@ try {
     releaseOwner();
     assert.equal((await owner.done).code, 0);
     console.log("PASS: denied ambiguous edit triggered error callback and was settled.");
+  } else if (scenario === "phantom") {
+    let staged = false;
+    for (let i = 0; i < 100 && !staged && !errors.length; i++) {
+      staged = (await rawRows()).some((p) => Object.values(p.pending).some((l) => l.includes("build:checkout")));
+      if (!staged) await delay(100);
+    }
+    assert.ok(staged, `Owner never recorded the build stage: ${JSON.stringify(await rawRows())}`);
+    const peer = run("PEER_CASE");
+    const settled = await Promise.race([
+      peerReady.then(() => "ready"),
+      peer.done.then(() => "exited"),
+      delay(30000, null, { ref: false }).then(() => "slow"),
+    ]);
+    assert.equal(settled, "ready", `Peer never reached its first turn: ${peer.output()}`);
+    owner.child.kill("SIGKILL");
+    await writeFile(path.join(directory, "finish"), "");
+    const result = await Promise.race([peer.done, delay(45000, null, { ref: false })]);
+    assert.ok(result, `Peer timed out: ${errors.join(";")} ${peer.output()}`);
+    assert.equal(result.code, 0, result.output);
+    assert.equal(errors.length, 0, errors.join(";"));
+    const events = result.output
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line))
+      .filter((e) => e.type === "tool_use");
+    assert.equal(events.filter((e) => e.part.tool === "coord_exclusive").length, 2, result.output);
+    assert.match(events.find((e) => e.part.tool === "coord_share").part.state.output, /Sharing resumed/);
+    const cleaner = new Redis(redisPort, "127.0.0.1");
+    try {
+      await cleaner.hdel((await locate(directory)).project, "ghost");
+    } finally {
+      cleaner.disconnect();
+    }
+    let leftover = await rawRows();
+    for (let i = 0; i < 50 && leftover.length > 0; i++) {
+      await delay(100);
+      leftover = await rawRows();
+    }
+    assert.deepEqual(leftover, []);
+    console.log(
+      "PASS: the crashed session's real in-flight work expired; a phantom empty entry never blocked the next grant.",
+    );
   } else if (["outage", "deny", "lost-grant"].includes(scenario)) {
     const result = await Promise.race([owner.done, delay(40000, null, { ref: false })]);
     assert.ok(result, "Offline edit timed out");

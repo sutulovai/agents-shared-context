@@ -250,3 +250,70 @@ test("failed edit releases only its own provisional claims, including overlappin
   assert.deepEqual((await run("who", a)).sessions[0].paths, ["preclaimed", "shared", "written"]);
   await run("leave", a);
 });
+
+test("stage records nothing when it protects no path", async () => {
+  await run("parallel", a);
+  await call("stage", a, "shell-call", []);
+  assert.deepEqual(JSON.parse(await redis.hget(key, a.id)).pending, {});
+  assert.deepEqual((await run("who", b)).sessions.find((s) => s.id === a.id).paths, []);
+  await run("leave", a);
+});
+
+test("an empty pending entry never drains a grant and shows no blocker", async () => {
+  await run("parallel", a);
+  await run("parallel", b);
+  const row = JSON.parse(await redis.hget(key, a.id));
+  row.pending = { z: [] };
+  await redis.hset(key, a.id, JSON.stringify(row));
+  assert.equal((await veto(b, "work")).status, "exclusive");
+  assert.equal((await run("who", a)).owner, undefined);
+  await call("share", b, "request");
+  const mixed = JSON.parse(await redis.hget(key, b.id));
+  mixed.pending = { e: [], r: ["busy"] };
+  await redis.hset(key, b.id, JSON.stringify(mixed));
+  assert.equal((await veto(b, "work")).status, "pending");
+  await call("abandon", b, "r");
+  assert.equal((await veto(b, "work")).status, "exclusive");
+  await Promise.all([a, b].map((o) => run("leave", o)));
+});
+
+test("who names the session whose work drains a pending lock", async () => {
+  await run("parallel", a);
+  await run("parallel", b);
+  await call("stage", b, "edit", ["busy"]);
+  assert.equal((await veto(a, "work")).status, "pending");
+  assert.equal((await run("who", a)).owner, b.id);
+  assert.equal((await run("who", b)).owner, b.id);
+  await call("finish", b, "edit");
+  assert.equal((await veto(a, "work")).status, "exclusive");
+  assert.equal((await run("who", a)).owner, undefined);
+  await Promise.all([a, b].map((o) => run("leave", o)));
+});
+
+test("join and parallel replies list the session's own recorded pending calls", async () => {
+  await run("parallel", a);
+  await call("stage", a, "c1", ["x"]);
+  assert.deepEqual((await run("join", a)).pending, ["c1"]);
+  assert.deepEqual((await run("parallel", b)).pending, []);
+  await Promise.all([a, b].map((o) => run("leave", o)));
+});
+
+test("a reloaded session adopts its own row only when recorded work is in flight", async () => {
+  await run("parallel", a);
+  await call("stage", a, "c1", ["x"]);
+  const r = await run("join", { ...a, token: "replacement" });
+  assert.equal(r.status, "active");
+  assert.deepEqual(r.pending, ["c1"]);
+  await call("abandon", { ...a, token: "replacement" }, "c1");
+  assert.deepEqual((await run("who", b)).sessions.find((s) => s.id === a.id).paths, []);
+  await run("leave", { ...a, token: "replacement" });
+  await run("parallel", b);
+  await run("claim", b, ["y"]);
+  assert.equal((await run("parallel", { ...b, token: "stale" })).status, "occupied");
+  const granted = JSON.parse(await redis.hget(key, b.id));
+  granted.policy = { request: "q", mode: "work", reason: "Release verification", phase: "pending" };
+  granted.pending = { z: ["busy"] };
+  await redis.hset(key, b.id, JSON.stringify(granted));
+  assert.equal((await run("parallel", { ...b, token: "stale" })).status, "occupied");
+  await run("leave", b);
+});

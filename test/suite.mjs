@@ -49,6 +49,7 @@ try {
     "peer-status",
     "blocking-claim",
     "build",
+    "phantom",
     "veto",
     "failed-build",
     "lost-grant",

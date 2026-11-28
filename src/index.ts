@@ -126,6 +126,15 @@ export default {
       if (request && projectWaits.get(id) !== request) return r;
       m.joined = r.status === "active" || (m.joined && r.status === "read-only");
       m.waiting = r.status === "waiting" || r.status === "read-only";
+      for (const call of r.pending ?? []) {
+        if (m.staged.has(call) || m.settling.has(call)) continue;
+        try {
+          await transact(m, "abandon", [], call);
+        } catch {
+          await warn(id, m);
+          break;
+        }
+      }
       return r;
     }
     function describe(r: Reply, m?: Member): string {
@@ -573,6 +582,13 @@ export default {
             const m = await member(context.sessionID);
             const r = await transact(m, "who");
             const content = r.status === "ok" ? JSON.stringify(r.sessions) : describe(r, m);
+            const blocker =
+              r.status === "ok" && r.sessions.some((s) => s.policy?.phase === "pending")
+                ? r.sessions.find((s) => s.id === r.owner)
+                : undefined;
+            const note = blocker
+              ? ` Exclusivity is pending: ${blocker.label} (${blocker.id.slice(-6)}) still has unfinished tracked work.`
+              : "";
             const signature =
               r.status === "ok"
                 ? JSON.stringify(
@@ -588,11 +604,12 @@ export default {
                 : content;
             if (m.whoStreak?.last === signature) m.whoStreak.count += 1;
             else m.whoStreak = { last: signature, count: 1 };
+            const answer = content + note;
             return {
               content:
                 m.whoStreak.count >= 3
-                  ? `${content} This answer will not change by itself: call coord_claim with wait: true to block until held paths free up, call coord_wait to wait for the project, or ask the user to enter /coord-wait or /coord-parallel.`
-                  : content,
+                  ? `${answer} This answer will not change by itself: call coord_claim with wait: true to block until held paths free up, call coord_wait to wait for the project, or ask the user to enter /coord-wait or /coord-parallel.`
+                  : answer,
             };
           } catch {
             return { content: outage };

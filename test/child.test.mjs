@@ -11,9 +11,9 @@ import plugin from "../dist/index.js";
 import { locate } from "../dist/resources.js";
 import { change } from "../dist/store.js";
 
-async function fixture(t, options = {}) {
-  const directory = await mkdtemp(path.join(os.tmpdir(), "asc-child-"));
-  execFileSync("git", ["init", "--quiet", directory]);
+async function fixture(t, options = {}, existingDirectory) {
+  const directory = existingDirectory ?? (await mkdtemp(path.join(os.tmpdir(), "asc-child-")));
+  if (!existingDirectory) execFileSync("git", ["init", "--quiet", directory]);
   let feed;
   const events = new ReadableStream({
     start(controller) {
@@ -196,7 +196,7 @@ test("a child runs without another join prompt but cannot take its parent's rese
   assert.ok(observer.tools.coord_who);
 });
 
-test("cancelling a draining veto preserves the running shell; a later exclusive owner alone can reopen sharing", async (t) => {
+test("cancelling a draining veto preserves the in-flight edit; a later exclusive owner alone can reopen sharing", async (t) => {
   const { tools, hooks, turn } = await fixture(t);
   await turn("parent");
   await turn("child");
@@ -207,18 +207,31 @@ test("cancelling a draining veto preserves the running shell; a later exclusive 
     messageID: "msg",
     sessionID: "child",
   };
-  await hooks.get("execute.before")(shell);
+  await hooks.get("evaluate")({
+    action: "edit",
+    sessionID: "child",
+    resources: ["mine.txt"],
+    effect: "ask",
+    source: { type: "tool", messageID: "m", id: "c1" },
+  });
   const ctl = new AbortController();
   const invoke = (name, id, input = {}, signal = new AbortController().signal) =>
     tools.get(name).execute(input, { sessionID: id, signal });
   const task = invoke("coord_exclusive", "parent", { mode: "work", reason: "Apply migration" }, ctl.signal);
-  const who = async () => JSON.parse((await invoke("coord_who", "child")).content);
-  for (let i = 0; i < 50 && !(await who()).some((s) => s.policy?.phase === "pending"); i++) await delay(10);
-  assert.ok((await who()).some((s) => s.policy?.phase === "pending"));
+  const who = async () => (await invoke("coord_who", "child")).content;
+  for (let i = 0; i < 50 && !(await who()).includes('"phase":"pending"'); i++) await delay(10);
+  assert.ok((await who()).includes('"phase":"pending"'));
   ctl.abort();
   await assert.rejects(task, { name: "AbortError" });
-  assert.ok((await who()).every((s) => !s.policy));
-  await hooks.get("execute.after")({ ...shell, status: "completed", result: { content: "ok" } });
+  assert.ok(JSON.parse(await who()).every((s) => !s.policy));
+  await hooks.get("execute.after")({
+    tool: "edit",
+    sessionID: "child",
+    messageID: "m",
+    id: "c1",
+    status: "completed",
+    result: { content: "ok" },
+  });
   assert.match(
     (await invoke("coord_exclusive", "parent", { mode: "work", reason: "Apply migration" })).content,
     /exclusive/,
@@ -227,6 +240,82 @@ test("cancelling a draining veto preserves the running shell; a later exclusive 
   await assert.rejects(hooks.get("execute.before")(shell), /Read-only/);
   await invoke("coord_share", "parent");
   await hooks.get("execute.before")(shell);
+});
+
+test("a reloaded session abandons its recorded in-flight calls and is granted exclusivity", async (t) => {
+  const a = await fixture(t);
+  await a.turn("parent");
+  await a.hooks.get("evaluate")({
+    action: "edit",
+    sessionID: "parent",
+    resources: ["mine.txt"],
+    effect: "ask",
+    source: { type: "tool", messageID: "m1", id: "c1" },
+  });
+  a.setOnline(false);
+  await a.cleanup();
+  const row = JSON.parse(await a.client.hget(a.project, "parent"));
+  assert.ok(Object.keys(row.pending).length, "stage must be recorded while offline");
+  const b = await fixture(t, {}, a.directory);
+  await b.turn("parent");
+  const after = JSON.parse(await b.client.hget(b.project, "parent"));
+  assert.notEqual(after.token, row.token);
+  assert.deepEqual(after.pending, {});
+  assert.match(
+    (await invoke(b.tools, "coord_exclusive", "parent", { mode: "work", reason: "After reload" })).content,
+    /^Project exclusive/,
+  );
+});
+
+test("coord_who names the session whose in-flight work holds a pending lock", async (t) => {
+  const { tools, hooks, turn } = await fixture(t);
+  await turn("parent");
+  await turn("child");
+  await hooks.get("evaluate")({
+    action: "edit",
+    sessionID: "child",
+    resources: ["mine.txt"],
+    effect: "ask",
+    source: { type: "tool", messageID: "m", id: "c1" },
+  });
+  const ctl = new AbortController();
+  t.after(() => ctl.abort());
+  const task = invoke(tools, "coord_exclusive", "parent", { mode: "work", reason: "Rework" }, ctl.signal);
+  task.catch(() => {});
+  const who = async () => (await invoke(tools, "coord_who", "child")).content;
+  const named = async () => (await who()).includes("Exclusivity is pending");
+  for (let i = 0; i < 100 && !(await named()); i++) await delay(10);
+  assert.ok(await named(), "coord_who must name the session holding the pending lock");
+  assert.match(await who(), /Exclusivity is pending: child \(child\) still has unfinished tracked work\./);
+  ctl.abort();
+  await assert.rejects(task, { name: "AbortError" });
+});
+
+test("a session's own live call keeps draining its own exclusivity until it settles", async (t) => {
+  const { tools, hooks, turn } = await fixture(t);
+  await turn("parent");
+  await hooks.get("evaluate")({
+    action: "edit",
+    sessionID: "parent",
+    resources: ["mine.txt"],
+    effect: "ask",
+    source: { type: "tool", messageID: "m", id: "c1" },
+  });
+  const task = invoke(tools, "coord_exclusive", "parent", { mode: "work", reason: "Rework" });
+  task.catch(() => {});
+  const who = async () => (await invoke(tools, "coord_who", "parent")).content;
+  const selfNamed = async () => (await who()).includes("Exclusivity is pending: parent (parent)");
+  for (let i = 0; i < 100 && !(await selfNamed()); i++) await delay(10);
+  assert.ok(await selfNamed(), "The session's own in-flight work must name itself as the blocker");
+  await hooks.get("execute.after")({
+    tool: "edit",
+    sessionID: "parent",
+    messageID: "m",
+    id: "c1",
+    status: "completed",
+    result: { content: "ok" },
+  });
+  assert.match((await task).content, /^Project exclusive/);
 });
 
 test("slash wait blocks on a claimless peer and reports progress", async (t) => {

@@ -55,21 +55,27 @@ export interface Reply {
   path?: string;
   reason?: string;
   statusDue?: boolean;
+  pending?: string[];
 }
 
 // Redis 7.4 field expiration lets each session disappear independently, even when other sessions stay busy.
 const transact = `
 local key, op, id, token, label, ttl = KEYS[1], unpack(ARGV,1,5)
-local function answer(status, sessions, owner, path, reason, ownerLabel, statusDue)
-  return cjson.encode({status=status, sessions=sessions, owner=owner, path=path, reason=reason, label=ownerLabel,statusDue=statusDue})
+local function answer(status, sessions, owner, path, reason, ownerLabel, statusDue, pending)
+  return cjson.encode({status=status, sessions=sessions, owner=owner, path=path, reason=reason, label=ownerLabel,statusDue=statusDue,pending=pending})
 end
 local function nowMs()
   local time=redis.call('TIME')
   return tonumber(time[1])*1000+math.floor(tonumber(time[2])/1000)
 end
+local function hasWork(row) for _,list in pairs(row.pending) do if #list>0 then return true end end return false end
 local value=redis.call('HGET',key,id)
 local self=value and cjson.decode(value)
-if self and self.token~=token and (op=='join' or op=='parallel') then return answer('occupied') end
+if self and self.token~=token and (op=='join' or op=='parallel') then
+  if self.policy or not hasWork(self) then return answer('occupied') end
+  self.token=token
+  self.label=label
+end
 if op~='who' and self and self.token~=token then return answer('lost') end
 if op=='leave' then
   if not self then return answer('lost') end
@@ -127,7 +133,7 @@ if op=='who' or op=='join' or op=='parallel' or op=='exclusive' or op=='claim' o
   for i=1,#rows,2 do
     local p=cjson.decode(rows[i+1])
     if p.policy then gate=p.policy; gateOwner=rows[i]; gateLabel=p.label end
-    if op=='exclusive' and (next(p.pending) or (p.kept['build:checkout'] and not (rows[i]==id and p.policy and p.policy.phase=='exclusive'))) then draining=rows[i] end
+    if (op=='exclusive' or op=='who') and (hasWork(p) or (p.kept['build:checkout'] and not (rows[i]==id and p.policy and p.policy.phase=='exclusive'))) then draining=rows[i] end
     if op=='who' or (rows[i]~=id and p.state=='active') then
       if rows[i]~=id and p.state=='active' then hasActivePeer=true end
       if op=='project-probe' and (not p.projectWaitUntil or p.projectWaitUntil<=now or next(p.pending)) then
@@ -151,7 +157,7 @@ if op=='who' or op=='join' or op=='parallel' or op=='exclusive' or op=='claim' o
     end
   end
 end
-if op=='who' then return answer('ok',peers) end
+if op=='who' then return answer('ok',peers,draining) end
 if op=='project-probe' then
   local blocked=(gate and gateOwner~=id) or #peers>0
   self.projectWaitUntil=blocked and now+4000 or nil
@@ -206,7 +212,7 @@ elseif op=='claim' or op=='stage' then
     for _ in pairs(self.pending) do count=count+1 end
     if count>=32 and not self.pending[call] then return answer('full') end
     for _,f in ipairs(self.pending[call] or {}) do paths[f]=true end
-    self.pending[call]=collect(paths)
+    if next(paths) then self.pending[call]=collect(paths) else self.pending[call]=nil end
   end
   status='acquired'
 elseif op=='finish' or op=='abandon' then
@@ -221,7 +227,13 @@ if #self.paths>256 then return answer('full') end
 redis.call('HSET',key,id,cjson.encode(self))
 redis.call('HPEXPIRE',key,ttl,'FIELDS',1,id)
 local statusDue=call=='status-reminder' and status=='active' and hasActivePeer and statusStale(self.reportedStatus)
-return answer(status,peers,status=='read-only' and gateOwner or (status=='pending' and draining or nil),nil,status=='read-only' and gate.reason or nil,status=='read-only' and gateLabel or nil,statusDue or nil)
+local selfPending
+if op=='join' or op=='parallel' then
+  selfPending={}
+  for c in pairs(self.pending) do table.insert(selfPending,c) end
+  table.sort(selfPending)
+end
+return answer(status,peers,status=='read-only' and gateOwner or (status=='pending' and draining or nil),nil,status=='read-only' and gate.reason or nil,status=='read-only' and gateLabel or nil,statusDue or nil,selfPending)
 `;
 
 export async function change(
@@ -261,5 +273,6 @@ export async function change(
   const reply = JSON.parse(String(raw)) as Reply;
   if (!Array.isArray(reply.sessions)) reply.sessions = [];
   for (const peer of reply.sessions) if (!Array.isArray(peer.paths)) peer.paths = [];
+  if (!Array.isArray(reply.pending)) reply.pending = [];
   return reply;
 }
