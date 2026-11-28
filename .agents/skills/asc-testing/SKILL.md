@@ -17,7 +17,7 @@ Every change is proved at the lowest layer that can fail, then again at the pack
 | Documented install   | `ASC_INSTALL=global-managed npm run test:acceptance` | Docker, no external Redis   | The same, installed through a global config entry; OpenCode starts `agents-shared-context-6390` | 2–3 minutes                      |
 | Live model           | `node test/live.mjs`                                 | Redis, a provider account   | How a real model uses the tools                                                                 | tokens, 2–8 minutes per scenario |
 
-`npm test` runs `tsc` first, so a type error fails before any test executes. `npm run format:check`, `npm run check:public` and `openspec validate --all --strict` are CI gates too.
+`npm test` runs `tsc` first, so a type error fails before any test executes. A bare `node --test` run does not rebuild `dist/`, and the tests import `../dist/index.js`: run `npm run build` (or just `npm test`) before a targeted rerun, or a red-run proof passes under both the old and the new implementation. `npm run format:check`, `npm run check:public` and `openspec validate --all --strict` are CI gates too.
 
 What each layer cannot show:
 

@@ -22,10 +22,11 @@ Rules live in Lua when two sessions can race for them. Rules live in TypeScript 
 
 - **Fail open, never lie.** When Redis cannot answer, the edit proceeds with a visible warning. `coord_who` reports unavailability instead of an empty project. An OpenCode `deny` is never upgraded to `allow`.
 - **One atomic decision.** A claim checks every peer and writes in the same Lua invocation. There is no read-then-write across two calls and no key scan outside the project hash.
-- **Ownership is a token.** Renewal and release are refused when the token differs. A new plugin instance with the same session ID gets `occupied`, not the lease.
+- **Ownership is a token.** Renewal and release are refused when the token differs. A new plugin instance with the same session ID gets `occupied`, not the lease — except one carve-out (2026-11-28 phantom-drain): a `join`/`parallel` adopts its own session's row when the row holds no policy and records in-flight work with at least one path, so a reloaded process can sweep the stale entries its predecessor left behind.
 - **Native edits are provisional.** A claim taken for a tool call exists until that call finishes. Rejection or failure abandons only that call's claim.
 - **Parallel needs both sides.** A newcomer's choice cannot override a veto. Exclusive `work` mode outranks earlier file claims because their owners are read-only meanwhile.
 - **A grant must be usable.** A session told "exclusive" must be able to edit; a tool called "wait" must actually wait. A live model lost trust in both when they did not, and went looking for a way around the plugin.
+- **One call, not a loop.** An LLM-facing tool returns a terminal, decided outcome in one call. Any inspect, acquire, block, re-check cycle runs inside the plugin — atomically in Lua or as a blocking call that retries server-side — never as model turns. A blocked model left to poll `coord_who` made ~77 polls until its context burned; one blocking `coord_claim` with `wait: true` replaced that state machine, and the live model then polled zero times through 40 owner edits.
 - **Nothing is stored that is not needed for coordination.** Session IDs, titles, relative paths, tokens, a short reason. No prompts, diffs or credentials.
 - **Bounds everywhere.** 128 sessions per project, 256 paths per session, 32 concurrent provisional calls, 160 characters for a reason. Each has a visible status (`full`), never a silent drop.
 - **A file belongs to one working tree.** Linked worktrees share a project but not files: a file resource carries a hash of its working tree. Builds and exclusivity stay project-wide.
@@ -80,6 +81,7 @@ Plugin:
 - The event stream ending without an abort. Renewal keeps running on its timer and falls back to the host's session status.
 - An outage notice left in a session's instructions after Redis came back, when the session only ever waited. `recovered()` now runs on every successful admission and reservation.
 - `coord_wait` was a no-op for a parallel session, and exclusive `work` mode was still blocked by earlier claims. Both were found by live models, not by tests.
+- A repeated-output guard compared full `coord_who` output and could never fire: each result carries a live `expiresInMs` countdown that differs on every call. Compare a signature that omits per-call volatile fields, not the raw text.
 - Found by an independent reviewer, each with a test now: a stale in-memory veto blocked its own owner after a lease loss; two linked worktrees conflicted on same-named files; a claim on a directory reserved nothing; a session without a Redis record was told "another session is active" when it asked for exclusivity; a once-per-session notice was spent on a failed command; `coord_who` printed `[]` for a session that had left.
 - A model that distrusts a quiet command reruns it. The tool result of a finished stable build states that source protection ended, so a rerun asks for it again.
 - The unused `drop` operation was removed from the Lua script and the `Operation` union together. An operation with no caller in `src/index.ts` is dead code.
