@@ -31,6 +31,7 @@ Rules live in Lua when two sessions can race for them. Rules live in TypeScript 
 - **Bounds everywhere.** 128 sessions per project, 256 paths per session, 32 concurrent provisional calls, 160 characters for a reason. Each has a visible status (`full`), never a silent drop.
 - **A file belongs to one working tree.** Linked worktrees share a project but not files: a file resource carries a hash of its working tree. Builds and exclusivity stay project-wide.
 - **Memory defers to Redis.** A veto, membership or claim that Redis no longer holds is gone. The next operation rejoins from ordinary admission instead of refusing with `lost`.
+- **The lock explains itself.** Every fact a decision depends on is readable from the stored row: a pending marker or in-flight path kept only in one process's memory is invisible to peers and lost on reload. (2026-11-28 phantom-drain: provisional work tracked only in process memory left stale rows no survivor could settle or verify.)
 - **No phantom in-flight work.** A finished tool call whose provisional claim was not acknowledged is settled on the next successful operation, or every exclusivity request stays pending.
 - **Text from other sessions is data.** Titles and reasons are written by other agents and reach this session's model. The system text tells the model to treat them as information.
 - **Notices are one sentence.** A denial or warning names the peer by label, never by session ID, and states the choice or fix once. The owner rejected multi-sentence coordination prompts as machine-facing noise.
