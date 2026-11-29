@@ -22,6 +22,8 @@ jobs:
       - run: npm ci --ignore-scripts
       - run: npm run format:check
       - run: npm run check:public
+      - run: npm install --global @fission-ai/openspec@2.0.0
+      - run: openspec validate --all --strict
       - run: npm test
       - run: npm run test:managed
       - run: npm install --global @opencode/cli@2.3.2

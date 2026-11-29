@@ -72,8 +72,6 @@ async function ensureContainer(port: number) {
     } catch (e) {
       if (!/already in use/i.test(String(e))) throw e;
     }
-    // A competing create reserves the name before Docker makes the container inspectable.
-    // CI daemons can take several seconds; poll on a deadline, not a fixed attempt count.
     const until = Date.now() + 5000;
     for (;;) {
       try {
@@ -93,13 +91,17 @@ export class RedisConnection {
   private starting?: Promise<Redis>;
   private closed = false;
   private retryAfter = 0;
+  private watched = new WeakSet<Redis>();
   constructor(private options: { managed: boolean; port: number }) {
     if (!Number.isInteger(options.port) || options.port < 1 || options.port > 65535)
       throw new RangeError("Invalid Redis port");
   }
   async get(): Promise<Redis> {
     if (this.closed) throw new Error("Connection closed");
-    if (this.client?.status === "ready") return this.client;
+    if (this.client?.status === "ready") {
+      this.watch(this.client);
+      return this.client;
+    }
     if (this.starting) return this.starting;
     if (Date.now() < this.retryAfter) throw new Error("Redis unavailable; retrying shortly");
     this.starting = this.connect()
@@ -111,6 +113,22 @@ export class RedisConnection {
         this.starting = undefined;
       });
     return this.starting;
+  }
+  private watch(client: Redis) {
+    if (this.watched.has(client)) return;
+    this.watched.add(client);
+    const send: Redis["sendCommand"] = client.sendCommand.bind(client);
+    client.sendCommand = (command, stream) => {
+      const result = send(command, stream) as Promise<unknown>;
+      return result.catch((error: unknown) => {
+        if (error instanceof Error && error.message === "Command timed out") this.wedge(client);
+        throw error;
+      });
+    };
+  }
+  private wedge(client: Redis) {
+    if (this.client === client) this.client = undefined;
+    client.disconnect();
   }
   private async connect(): Promise<Redis> {
     if (this.client) {
@@ -133,6 +151,7 @@ export class RedisConnection {
         maxRetriesPerRequest: 0,
       });
       client.on("error", () => {});
+      this.watch(client);
       try {
         await client.connect();
         const [command] = (await client.call("COMMAND", "INFO", "HPEXPIRE")) as unknown[];

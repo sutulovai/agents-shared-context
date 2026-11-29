@@ -16,7 +16,6 @@ import { change } from "../dist/store.js";
 const root = await mkdtemp(path.join(os.tmpdir(), "asc-acceptance-"));
 const directory = path.join(root, "checkout");
 const scenario = process.env.ASC_SCENARIO ?? "patch";
-// Mirrors the README install: one global plugin entry in managed mode, nothing project-local.
 const globalManaged = process.env.ASC_INSTALL === "global-managed";
 const joinScenario = scenario.startsWith("join");
 let apiURL;
@@ -242,10 +241,10 @@ const server = http.createServer(async (req, res) => {
         { patchText: "*** Begin Patch\n*** Update File: shared.txt\n@@\n-owner\n+stolen\n*** End Patch" },
       ];
     } else if (scenario === "phantom" && actor === "peer" && step === 1) {
-      const rows = await rawRows();
+      const participants = await snapshot();
       assert.ok(
-        rows.some((p) => Object.values(p.pending).some((l) => l.includes("build:checkout"))),
-        JSON.stringify(rows),
+        participants.some((p) => p.paths.includes("build:checkout")),
+        JSON.stringify(participants),
       );
       peerAsked();
       call = ["coord_exclusive", { mode: "work", reason: "After the crash" }];
@@ -273,7 +272,6 @@ const server = http.createServer(async (req, res) => {
     } else if (["build", "failed-build", "phantom"].includes(scenario) && step === 1) {
       call = ["shell", { command: "./gradlew test", timeout: 30000 }];
     } else if (scenario === "build" && actor === "owner") {
-      // The shell command itself keeps this session busy.
     } else if (scenario === "outage" && step === 1) {
       call = ["coord_who", {}];
     } else if ((scenario === "deny" && step === 1) || (scenario === "outage" && step === 2)) {
@@ -383,7 +381,6 @@ const env = {
   OPENCODE_PASSWORD: randomUUID(),
 };
 const port = ["recover", "ambiguous-deny"].includes(scenario) ? proxy.address().port : redisPort;
-// A closed port is not a safe outage fixture: another test can bind one. This server accepts and resets.
 const refusing = net.createServer((socket) => socket.destroy());
 if (["outage", "deny"].includes(scenario))
   await new Promise((resolve) => refusing.listen(0, "127.0.0.1", resolve));
@@ -393,7 +390,6 @@ const containersBefore = globalManaged
   : execFileSync("docker", ["ps", "-aq", "--filter", "name=agents-shared-context-"], { encoding: "utf8" }).trim();
 const joinMode = joinScenario && scenario !== "join-default-wait" ? "ask" : "parallel";
 const extras = ["rollback", "ambiguous-deny"].includes(scenario) ? [vetoPlugin] : [];
-// Mirrors the README install: one global plugin entry in managed mode, nothing project-local.
 const pluginEntry = { package: plugin, options: { managed: globalManaged, join: joinMode } };
 if (!globalManaged) {
   pluginEntry.options.port = offlinePort || port;
@@ -493,7 +489,7 @@ try {
   } else if (scenario === "phantom") {
     let staged = false;
     for (let i = 0; i < 100 && !staged && !errors.length; i++) {
-      staged = (await rawRows()).some((p) => Object.values(p.pending).some((l) => l.includes("build:checkout")));
+      staged = (await snapshot()).some((p) => p.paths.includes("build:checkout"));
       if (!staged) await delay(100);
     }
     assert.ok(staged, `Owner never recorded the build stage: ${JSON.stringify(await rawRows())}`);
@@ -795,7 +791,6 @@ try {
     );
     console.log("PASS: global managed install started one labelled loopback-only Redis container on 6390.");
   } else {
-    // An unmanaged run must never create the managed container: a wrong option would otherwise look like an outage.
     const managedContainers = () =>
       execFileSync("docker", ["ps", "-aq", "--filter", "name=agents-shared-context-"], {
         encoding: "utf8",

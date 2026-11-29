@@ -104,7 +104,7 @@ For recognized builds in this project, use the shell tool's working-directory ar
 
 **There is no maximum session duration.** While the host and Redis are healthy, renewal continues even during a silent foreground build. A suspended laptop or unavailable service can interrupt renewal. The next edit must acquire its resources again; past offline writes cannot be retroactively coordinated.
 
-If a crashed OpenCode instance left a live lease for the same session ID, its replacement waits for expiry instead of taking ownership. Split very large edits into batches: one reservation supports up to 256 paths, and one project supports up to 128 simultaneous participants.
+If a crashed OpenCode instance left a live lease for the same session ID, its replacement adopts the lease and sweeps the recorded in-flight work when work was in flight and no exclusivity request was held, and waits for expiry otherwise. Split very large edits into batches: one reservation supports up to 256 paths, and one project supports up to 128 simultaneous participants.
 
 ## Privacy and limits
 
@@ -140,9 +140,10 @@ The managed test creates and removes its own Docker container. The acceptance su
 docker run --rm -d --name asc-live-redis -p 127.0.0.1::6379 redis:7.4-alpine redis-server --save '' --appendonly no
 export REDIS_URL=redis://127.0.0.1:$(docker port asc-live-redis 6379 | cut -d: -f2)
 export ASC_LIVE_MODEL='provider/model'
-ASC_SCENARIO=gate         node test/live.mjs
-ASC_SCENARIO=conflict     node test/live.mjs
-ASC_SCENARIO=stable-build node test/live.mjs
+ASC_SCENARIO=gate           node test/live.mjs
+ASC_SCENARIO=conflict       node test/live.mjs
+ASC_SCENARIO=stable-build   node test/live.mjs
+ASC_SCENARIO=blocking-claim node test/live.mjs
 docker rm -f asc-live-redis
 ```
 

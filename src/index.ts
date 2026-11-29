@@ -29,7 +29,56 @@ const outage =
   "Shared context unavailable. Ordinary work may overlap and exclusivity is not guaranteed; a protected build will not start without a verified grant. Check local Redis or Docker. Existing OpenCode permissions still apply.";
 const scopeError =
   "Shared context could not identify the session directory. Verify that it still exists and that Git is available.";
+const pathLimit = "Invalid input: each coordinated path must be at most 4096 bytes.";
 const key = "shared-context/status";
+
+type BlockStep =
+  | { done: string }
+  | { stop: true }
+  | { retry: { blocked?: string; blocker: string; readOnly?: boolean } };
+
+const blockOn = async (
+  m: Member,
+  signal: AbortSignal,
+  context: { progress?: (update: { title: string }) => Promise<void> },
+  options: {
+    cancelled: (blocked?: string) => string;
+    recover: (error: unknown, blocked?: string) => Promise<string>;
+    aborted: (error: unknown, blocked?: string) => Promise<string>;
+    step: () => Promise<BlockStep>;
+  },
+): Promise<string> => {
+  let blocked: string | undefined;
+  let lastBlocker: string | undefined;
+  try {
+    while (!m.closed) {
+      signal.throwIfAborted();
+      let next: BlockStep;
+      try {
+        next = await options.step();
+        if ("done" in next) return next.done;
+        if ("stop" in next) return options.cancelled(blocked);
+        if (next.retry.blocked !== undefined) blocked = next.retry.blocked;
+        if (next.retry.blocker !== lastBlocker) {
+          lastBlocker = next.retry.blocker;
+          await context.progress?.({
+            title: `Waiting for session ${next.retry.blocker.slice(-6)}${
+              next.retry.readOnly ? " (read-only)" : ""
+            }. Stop the tool to cancel.`,
+          });
+        }
+      } catch (error) {
+        if (error instanceof RangeError) return pathLimit;
+        return options.recover(error, blocked);
+      }
+      await delay(1500, undefined, { signal });
+    }
+  } catch (error) {
+    if (error instanceof RangeError) return pathLimit;
+    return options.aborted(error, blocked);
+  }
+  return options.cancelled(blocked);
+};
 
 export default {
   id: "agents-shared-context",
@@ -91,8 +140,6 @@ export default {
         await change(redis, m.scope.project, "share", m.owner, [], seconds * 1000, abandoned.request);
         if (m.veto === abandoned) m.veto = undefined;
       }
-      // A finished tool call whose result Redis never acknowledged keeps a phantom in-flight claim that
-      // blocks every exclusivity request. Settle those first whenever Redis is reachable again.
       for (const [call, result] of m.settling) {
         await change(redis, m.scope.project, result, m.owner, [], seconds * 1000, call);
         m.settling.delete(call);
@@ -146,10 +193,15 @@ export default {
       const holder = r.label && r.owner ? `${r.label} (${r.owner.slice(-6)})` : (r.owner ?? "another session");
       if (r.status === "read-only") return `Read-only: ${holder} requested exclusive access. ${r.reason ?? ""}`;
       if (r.status === "conflict") return `Conflict: ${shown} is held by ${holder}.`;
-      if (r.status === "occupied")
-        return "Another plugin instance owns this session's lease. Wait for expiry or close it.";
-      if (r.status === "waiting")
-        return `Another session is active: ${r.label ?? r.owner ?? "another session"}. Join it (/coord-wait) or work in parallel (/coord-parallel)?`;
+      if (r.status === "occupied") {
+        const remaining =
+          r.leaseMs && r.leaseMs > 0 ? ` (${Math.ceil(r.leaseMs / 1000)}s of lease remaining)` : "";
+        return `Another plugin instance owns this session's lease${remaining}. Wait for expiry or close it.`;
+      }
+      if (r.status === "waiting") {
+        const blocker = r.label ?? r.owner ?? r.sessions[0]?.label ?? r.sessions[0]?.id ?? "another session";
+        return `Another session is active: ${blocker}. Join it (/coord-wait) or work in parallel (/coord-parallel)?`;
+      }
       return `Reservation not granted: ${r.status}. Retry after checking coord_who.`;
     }
     async function reserve(
@@ -170,11 +222,15 @@ export default {
       };
       let r = await stage(expected);
       if (r.status === "lost") {
-        // A veto that Redis no longer knows must not keep blocking its own owner.
         if (expected && m.veto?.request === expected) m.veto = undefined;
         if (strict) {
           return r;
         }
+        const admitted = await enter(id, m);
+        if (admitted.status !== "active") return admitted;
+        r = await stage();
+      }
+      if (r.status === "waiting" && !strict) {
         const admitted = await enter(id, m);
         if (admitted.status !== "active") return admitted;
         r = await stage();
@@ -353,8 +409,11 @@ export default {
           event.effect = "deny";
           event.message = describe(r, m);
         }
-      } catch {
-        await warn(event.sessionID, m);
+      } catch (error) {
+        if (error instanceof RangeError) {
+          event.effect = "deny";
+          event.message = pathLimit;
+        } else await warn(event.sessionID, m);
       }
     });
     await ctx.tool.hook("execute.before", async (event) => {
@@ -407,7 +466,7 @@ export default {
       }
     });
     await ctx.tool.hook("execute.after", async (event) => {
-      const m = await members.get(event.sessionID);
+      const m = await members.get(event.sessionID)?.catch(() => undefined);
       if (!m) return;
       const call = `${event.messageID}:${event.id}`;
       if (m.staged.has(call) && !m.settling.has(call)) {
@@ -423,7 +482,6 @@ export default {
         try {
           if (m.buildVeto && m.veto?.request === m.buildVeto) {
             await yieldVeto(m, m.buildVeto);
-            // A model that distrusts a quiet command reruns it; the rerun must ask for protection again.
             m.notices.set(
               call,
               "Stable-source protection ended. Other sessions may edit again. Call coord_exclusive before the next protected build.",
@@ -503,7 +561,6 @@ export default {
           m.veto = { request, policy, establishing: true };
           let granted = false;
           try {
-            // A session without a Redis field would otherwise be told that another session is active.
             const admitted = await enter(context.sessionID, m);
             if (admitted.status !== "active") {
               if (m.veto?.request === request) m.veto = undefined;
@@ -670,43 +727,43 @@ export default {
           const m = await member(context.sessionID).catch(() => undefined);
           if (!m) return { content: scopeError };
           const input = raw as { paths: string[]; wait?: boolean };
-          const requested = input.paths;
+          const requested = input.paths ?? [];
+          if (requested.some((f) => Buffer.byteLength(f) > 4096)) throw new Error(pathLimit);
           const paths = await fileResources(m.scope, requested);
           if (input.wait) {
             const signal = AbortSignal.any([context.signal, stop.signal]);
-            let blocked: string | undefined;
-            let lastBlocker: string | undefined;
-            try {
-              while (!m.closed) {
-                signal.throwIfAborted();
-                await enter(context.sessionID, m);
-                const r = await reserve(context.sessionID, m, paths);
-                if (r.status === "acquired") return { content: `Reserved ${requested.join(", ")}` };
-                if (r.status !== "conflict" && r.status !== "read-only") return { content: describe(r, m) };
-                blocked = describe(r, m);
-                const blocker = r.owner ?? r.status;
-                if (blocker !== lastBlocker) {
-                  await context.progress?.({
-                    title: `Waiting for session ${blocker.slice(-6)}${
-                      r.status === "read-only" ? " (read-only)" : ""
-                    }. Stop the tool to cancel.`,
-                  });
-                  lastBlocker = blocker;
-                }
-                await delay(1500, undefined, { signal });
-              }
-              return { content: `Claim cancelled.${blocked ? ` Last status: ${blocked}` : ""}` };
-            } catch (error) {
-              if (signal.aborted)
-                return { content: `Claim cancelled.${blocked ? ` Last status: ${blocked}` : ""}` };
-              await warn(context.sessionID, m);
-              return { content: outage };
-            }
+            const cancelled = (blocked?: string) => `Claim cancelled.${blocked ? ` Last status: ${blocked}` : ""}`;
+            return {
+              content: await blockOn(m, signal, context, {
+                cancelled,
+                recover: async (_error, blocked) => {
+                  if (signal.aborted) return cancelled(blocked);
+                  await warn(context.sessionID, m);
+                  return outage;
+                },
+                aborted: async (_error, blocked) => cancelled(blocked),
+                step: async () => {
+                  await enter(context.sessionID, m);
+                  const r = await reserve(context.sessionID, m, paths);
+                  if (r.status === "acquired") return { done: `Reserved ${requested.join(", ")}` };
+                  if (r.status !== "conflict" && r.status !== "read-only" && r.status !== "waiting")
+                    return { done: describe(r, m) };
+                  return {
+                    retry: {
+                      blocked: describe(r, m),
+                      blocker: r.owner ?? r.sessions[0]?.id ?? r.status,
+                      readOnly: r.status === "read-only",
+                    },
+                  };
+                },
+              }),
+            };
           }
           try {
             const r = await reserve(context.sessionID, m, paths);
             return { content: r.status === "acquired" ? `Reserved ${requested.join(", ")}` : describe(r, m) };
-          } catch {
+          } catch (error) {
+            if (error instanceof RangeError) return { content: pathLimit };
             await warn(context.sessionID, m);
             return { content: outage };
           }
@@ -726,57 +783,56 @@ export default {
           const m = await member(context.sessionID).catch(() => undefined);
           if (!m) return { content: scopeError };
           const requested = (raw as { paths?: string[] }).paths ?? [];
+          if (requested.some((f) => Buffer.byteLength(f) > 4096)) throw new Error(pathLimit);
           const paths = requested.length ? await fileResources(m.scope, requested) : [];
           const established = m.joined;
           const projectWait = projectWaits.get(context.sessionID);
           const membership = members.get(context.sessionID);
           const signal = AbortSignal.any([context.signal, stop.signal]);
           try {
-            let blocked: string | undefined;
-            let lastBlocker: string | undefined;
-            while (!m.closed) {
-              signal.throwIfAborted();
-              if (projectWait && projectWaits.get(context.sessionID) !== projectWait) break;
-              try {
+            const content = await blockOn(m, signal, context, {
+              cancelled: (blocked) => `Wait cancelled.${blocked ? ` Last status: ${blocked}` : ""}`,
+              recover: async () => {
+                await warn(context.sessionID, m);
+                return outage;
+              },
+              aborted: async (error) => {
+                throw error;
+              },
+              step: async () => {
+                if (projectWait && projectWaits.get(context.sessionID) !== projectWait) return { stop: true };
                 const r = await enter(context.sessionID, m, !!projectWait);
-                if (projectWait && projectWaits.get(context.sessionID) !== projectWait) break;
+                if (projectWait && projectWaits.get(context.sessionID) !== projectWait) return { stop: true };
                 if (r.status === "active") {
                   await recovered(context.sessionID, m);
                   const probe = await transact(m, projectWait ? "project-probe" : "probe", paths, projectWait);
-                  if (projectWait && projectWaits.get(context.sessionID) !== projectWait) break;
+                  if (projectWait && projectWaits.get(context.sessionID) !== projectWait) return { stop: true };
                   if (probe.status === "ok")
                     return {
-                      content: projectWait
+                      done: projectWait
                         ? "Available: no participant is blocking this project wait. Resume work."
                         : `${paths.length ? `Available: no other session holds ${requested.join(", ")}.` : "Available: no other session holds files in this project."} This is not a reservation; re-read and claim files before editing.`,
                     };
                   if (probe.status !== "conflict" && probe.status !== "read-only" && probe.status !== "waiting")
-                    return { content: describe(probe, m) };
-                  blocked = describe(probe, m);
-                  const blocker = probe.owner ?? probe.status;
-                  if (blocker !== lastBlocker) {
-                    await context.progress?.({
-                      title: `Waiting for session ${blocker.slice(-6)}. Stop the tool to cancel.`,
-                    });
-                    lastBlocker = blocker;
-                  }
-                } else if (r.status !== "waiting" && r.status !== "read-only") return { content: describe(r, m) };
-                else {
-                  const blocker = r.owner ?? r.sessions[0]?.id ?? r.status;
-                  if (blocker !== lastBlocker) {
-                    await context.progress?.({
-                      title: `Waiting for session ${blocker.slice(-6)}. Stop the tool to cancel.`,
-                    });
-                    lastBlocker = blocker;
-                  }
+                    return { done: describe(probe, m) };
+                  return {
+                    retry: {
+                      blocked: describe(probe, m),
+                      blocker: probe.owner ?? probe.status,
+                      readOnly: probe.status === "read-only",
+                    },
+                  };
                 }
-              } catch {
-                await warn(context.sessionID, m);
-                return { content: outage };
-              }
-              await delay(1500, undefined, { signal });
-            }
-            return { content: `Wait cancelled.${blocked ? ` Last status: ${blocked}` : ""}` };
+                if (r.status !== "waiting" && r.status !== "read-only") return { done: describe(r, m) };
+                return {
+                  retry: {
+                    blocker: r.owner ?? r.sessions[0]?.id ?? r.status,
+                    readOnly: r.status === "read-only",
+                  },
+                };
+              },
+            });
+            return { content };
           } finally {
             const currentWait = !projectWait || projectWaits.get(context.sessionID) === projectWait;
             if (projectWait && currentWait) {

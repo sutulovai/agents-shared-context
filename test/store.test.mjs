@@ -141,9 +141,19 @@ test("an old wait cannot clear a newer project's wait marker", async () => {
   await call("project-probe", b, "old");
   await call("project-probe", b, "new");
   await call("project-unwait", b, "old");
-  assert.equal(JSON.parse(await redis.hget(key, b.id)).projectWaitRequest, "new");
+  await run("leave", a);
+  const observer = { id: "session-o", token: "fourth", label: "Observer" };
+  await run("parallel", observer);
+  assert.equal(
+    (await run("project-probe", observer)).status,
+    "ok",
+    "a session still holding a newer wait marker must not block another session's probe",
+  );
   await call("project-unwait", b, "new");
-  await Promise.all([a, b].map((owner) => run("leave", owner)));
+  const cleared = await run("project-probe", observer);
+  assert.equal(cleared.status, "waiting");
+  assert.equal(cleared.owner, b.id);
+  await Promise.all([b, observer].map((owner) => run("leave", owner)));
 });
 
 test("an incumbent drains in-flight work; neither a peer nor a newcomer can override its veto", async () => {
@@ -316,4 +326,139 @@ test("a reloaded session adopts its own row only when recorded work is in flight
   await redis.hset(key, b.id, JSON.stringify(granted));
   assert.equal((await run("parallel", { ...b, token: "stale" })).status, "occupied");
   await run("leave", b);
+});
+
+test("row keeps TTL after projectWait clear and early return", async () => {
+  const ttlOf = async (id) => (await redis.call("HPTTL", key, "FIELDS", 1, id))[0];
+  await run("parallel", a);
+  await run("parallel", b);
+  assert.equal((await run("project-probe", a)).status, "waiting");
+  await run("parallel", a);
+  assert.ok((await ttlOf(a.id)) > 0, "clearing the project wait must keep the lease TTL");
+  const waiter = { id: "session-w", token: "waiter", label: "Queued behind the pair" };
+  assert.equal((await run("join", waiter)).status, "waiting");
+  assert.equal((await run("project-probe", waiter)).status, "waiting");
+  assert.equal((await veto(waiter)).status, "waiting");
+  assert.ok((await ttlOf(waiter.id)) > 0, "an early return must keep the lease TTL");
+  await Promise.all([a, b, waiter].map((o) => run("leave", o)));
+});
+
+test("claim evicts oldest kept beyond 256 paths", async () => {
+  await run("parallel", a);
+  const claimed = Array.from({ length: 300 }, (_, i) => `cap-${String(i + 1).padStart(3, "0")}`);
+  const replies = [];
+  for (const f of claimed) replies.push((await run("claim", a, [f])).status);
+  assert.deepEqual(replies, Array(300).fill("acquired"));
+  const row = JSON.parse(await redis.hget(key, a.id));
+  assert.equal(row.keptOrder.length, 256);
+  assert.deepEqual(row.keptOrder, claimed.slice(44));
+  assert.deepEqual(Object.keys(row.kept).sort(), claimed.slice(44));
+  assert.deepEqual((await run("who", a)).sessions.find((s) => s.id === a.id).paths, claimed.slice(44));
+  await run("leave", a);
+});
+
+test("claims hold at exactly 256 paths and the 257th evicts the oldest", async () => {
+  await run("parallel", a);
+  const files = Array.from({ length: 257 }, (_, i) => `edge-${String(i + 1).padStart(3, "0")}`);
+  for (const f of files.slice(0, 256)) assert.equal((await run("claim", a, [f])).status, "acquired");
+  const row = JSON.parse(await redis.hget(key, a.id));
+  assert.deepEqual(row.keptOrder, files.slice(0, 256));
+  assert.equal((await run("who", a)).sessions.find((s) => s.id === a.id).paths.length, 256);
+  assert.equal((await run("claim", a, [files[256]])).status, "acquired");
+  const after = JSON.parse(await redis.hget(key, a.id));
+  assert.deepEqual(after.keptOrder, files.slice(1));
+  await run("leave", a);
+});
+
+test("a 33rd pending call exceeds the staging cap and is refused", async () => {
+  await run("parallel", a);
+  for (let i = 1; i <= 32; i++) {
+    assert.equal((await call("stage", a, `call-${i}`, [`p-${i}`])).status, "acquired");
+  }
+  assert.equal((await call("stage", a, "call-33", ["p-33"])).status, "full");
+  await run("leave", a);
+});
+
+test("a 129th session exceeds the membership cap and is refused", async () => {
+  const crowd = Array.from({ length: 128 }, (_, i) => ({
+    id: `crowd-${i}`,
+    token: `t-${i}`,
+    label: `Crowd ${i}`,
+  }));
+  for (const o of crowd) assert.equal((await run("parallel", o)).status, "active");
+  const extra = { id: "crowd-128", token: "t-128", label: "One too many" };
+  assert.equal((await run("parallel", extra)).status, "full");
+  await redis.del(key);
+});
+
+test("a legacy row with kept paths but no order is adoptable under the cap", async () => {
+  await redis.hset(
+    key,
+    "session-legacy-cap",
+    JSON.stringify({
+      token: "t",
+      state: "active",
+      label: "old",
+      kept: { "legacy-a": true },
+      pending: { c: ["legacy-p"] },
+    }),
+  );
+  const owner = { id: "session-legacy-cap", token: "t2", label: "Adopted legacy" };
+  await run("parallel", owner);
+  assert.equal((await run("claim", owner, ["legacy-b"])).status, "acquired");
+  const row = JSON.parse(await redis.hget(key, owner.id));
+  assert.deepEqual(Object.keys(row.kept).sort(), ["legacy-a", "legacy-b"]);
+  assert.deepEqual(row.keptOrder, ["legacy-a", "legacy-b"]);
+  assert.deepEqual((await run("who", owner)).sessions.find((s) => s.id === owner.id).paths, [
+    "legacy-a",
+    "legacy-b",
+    "legacy-p",
+  ]);
+  await run("leave", owner);
+});
+
+test("occupied reply carries the remaining lease", async () => {
+  await run("parallel", a);
+  const r = await run("parallel", { ...a, token: "stale" });
+  assert.equal(r.status, "occupied");
+  assert.ok(r.leaseMs > 598000 && r.leaseMs <= 600000, `leaseMs=${r.leaseMs}`);
+  await redis.hdel(key, a.id);
+});
+
+test("legacy row without kept/pending/paths does not abort ops", async () => {
+  await redis.hset(key, "session-legacy", JSON.stringify({ token: "t", state: "active", label: "old" }));
+  assert.deepEqual((await run("who", a)).sessions.find((s) => s.id === "session-legacy").paths, []);
+  assert.equal((await run("parallel", b)).status, "active");
+  assert.equal((await run("claim", b, ["fresh"])).status, "acquired");
+  await run("leave", b);
+  await run("leave", { id: "session-legacy", token: "t", label: "old" });
+  await redis.hset(
+    key,
+    "session-legacy",
+    JSON.stringify({ token: "t", state: "active", label: "old", pending: { c: ["p"] } }),
+  );
+  const adopted = { id: "session-legacy", token: "t2", label: "Adopted legacy" };
+  assert.equal((await run("parallel", adopted)).status, "active");
+  assert.equal((await run("claim", adopted, ["legacy-file"])).status, "acquired");
+  await run("leave", adopted);
+});
+
+test("ops reach Redis through one defined script with EVALSHA and an EVAL fallback", async () => {
+  const wire = [];
+  const monitor = await redis.monitor();
+  monitor.on("monitor", (_time, args) => {
+    if (/^eval/i.test(String(args[0])) && String(args[3]) === key) wire.push(String(args[0]).toLowerCase());
+  });
+  try {
+    await run("parallel", a);
+    await redis.call("script", "flush");
+    wire.length = 0;
+    assert.equal((await run("parallel", a)).status, "active");
+    assert.equal((await run("claim", a, ["scripted"])).status, "acquired");
+    for (let i = 0; i < 100 && wire.length < 3; i++) await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.deepEqual(wire, ["evalsha", "eval", "evalsha"]);
+    await run("leave", a);
+  } finally {
+    monitor.disconnect();
+  }
 });

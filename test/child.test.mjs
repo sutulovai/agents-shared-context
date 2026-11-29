@@ -20,7 +20,6 @@ async function fixture(t, options = {}, existingDirectory) {
       feed = controller;
     },
   });
-  // The plugin talks to Redis through a proxy the test can switch off to imitate a short outage.
   const upstreamPort = Number(new URL(process.env.REDIS_URL ?? "redis://127.0.0.1:6379").port || 6379);
   let online = true;
   let dropStage = false;
@@ -59,6 +58,7 @@ async function fixture(t, options = {}, existingDirectory) {
   const hooks = new Map(),
     tools = new Map(),
     commands = new Map();
+  const instructions = [];
   const clock = {};
   const hook = async (key, fn) => {
     hooks.set(key, fn);
@@ -74,8 +74,12 @@ async function fixture(t, options = {}, existingDirectory) {
         time: clock[sessionID] ?? { busy: Date.now() },
         ...(sessionID === "child" ? { parentID: "parent" } : {}),
       }),
-      // The warning path writes a session instruction; without this stub a failure masks itself as a TypeError.
-      instructions: { entry: { put: async () => {}, remove: async () => {} } },
+      instructions: {
+        entry: {
+          put: async (entry) => instructions.push({ ...entry, action: "put" }),
+          remove: async (entry) => instructions.push({ ...entry, action: "remove" }),
+        },
+      },
       prompt: async () => {},
     },
     permission: { hook },
@@ -93,7 +97,6 @@ async function fixture(t, options = {}, existingDirectory) {
   };
   const cleanup = await plugin.setup(ctx);
   const client = new Redis(upstreamPort, "127.0.0.1");
-  // One unload per fixture, whether a test asks for it explicitly or the hook does.
   let cleaned;
   const unload = () => (cleaned ??= cleanup());
   t.after(async () => {
@@ -119,6 +122,7 @@ async function fixture(t, options = {}, existingDirectory) {
     clock,
     directory,
     client,
+    instructions,
     cleanup: unload,
     project: (await locate(directory)).project,
     setOnline: (value) => {
@@ -478,7 +482,7 @@ test("cancelling a superseded wait does not clear a newer wait", async (t) => {
 });
 
 test("cancelling slash wait preserves an active session's claims", async (t) => {
-  const { tools, commands, turn, client, project } = await fixture(t);
+  const { tools, commands, turn, clock, feed, client, project } = await fixture(t);
   await turn("parent");
   await turn("child");
   await invoke(tools, "coord_claim", "child", { paths: ["mine.txt"] });
@@ -498,7 +502,15 @@ test("cancelling slash wait preserves an active session's claims", async (t) => 
   await assert.rejects(waiting, { name: "AbortError" });
   const sessions = JSON.parse((await invoke(tools, "coord_who", "child")).content);
   assert.ok(sessions.find((s) => s.id === "child")?.paths.some((p) => p.startsWith("file:mine.txt@")));
-  assert.equal(JSON.parse(await client.hget(project, "child")).projectWaitUntil, undefined);
+  clock.parent = { busy: 1, idle: 2 };
+  await new Promise((handled) =>
+    feed.enqueue({ event: { type: "session.idle", data: { sessionID: "parent" } }, handled }),
+  );
+  const observer = { id: "observer", token: "t", label: "Observer" };
+  await change(client, project, "parallel", observer);
+  const probe = await change(client, project, "project-probe", observer);
+  assert.equal(probe.status, "waiting", "the cancelled waiter must block other sessions again");
+  assert.equal(probe.owner, "child");
 });
 
 test("two established project waiters make progress without losing their claims", async (t) => {
@@ -614,6 +626,30 @@ test("a shell command that may write files carries the coordination notice once 
   assert.doesNotMatch(await shell("echo y > other.txt"), /not coordinated/, "The notice must not repeat");
 });
 
+test("an edit touching a path outside the checkout carries the outside-checkout notice", async (t) => {
+  const { hooks, turn } = await fixture(t);
+  await turn("parent");
+  const edit = {
+    action: "edit",
+    sessionID: "parent",
+    resources: ["mine.txt", "../outside.txt"],
+    effect: "ask",
+    source: { type: "tool", messageID: "m", id: "c1" },
+  };
+  await hooks.get("evaluate")(edit);
+  assert.equal(edit.effect, "ask", "An outside path must not refuse the whole edit");
+  const event = {
+    tool: "edit",
+    sessionID: "parent",
+    messageID: "m",
+    id: "c1",
+    status: "completed",
+    result: { content: "ok" },
+  };
+  await hooks.get("execute.after")(event);
+  assert.match(String(event.result.content), /Some paths are outside this checkout and not coordinated\./);
+});
+
 test("a veto that Redis no longer holds does not block its own owner", async (t) => {
   const { tools, hooks, turn, client, project } = await fixture(t);
   await turn("parent");
@@ -621,7 +657,6 @@ test("a veto that Redis no longer holds does not block its own owner", async (t)
     (await invoke(tools, "coord_exclusive", "parent", { mode: "work", reason: "Rework" })).content,
     /exclusive/,
   );
-  // The lease expires while the laptop sleeps: the whole project field is gone.
   await client.del(project);
   const edit = { action: "edit", sessionID: "parent", resources: ["x.txt"], effect: "ask" };
   await hooks.get("evaluate")(edit);
@@ -955,6 +990,29 @@ test("the heartbeat ends an idle session, and plugin cleanup removes every membe
   assert.deepEqual(await who(), [], "Plugin unload left members behind");
 });
 
+test("a heartbeat that cannot renew the lease warns the session with a recovery hint", async (t) => {
+  const { turn, instructions, client, project } = await fixture(t, { leaseSeconds: 10 });
+  await turn("parent");
+  await client.hdel(project, "parent");
+  const lost = () => instructions.find((e) => e.action === "put" && /Previous lease lost/.test(e.value ?? ""));
+  for (let i = 0; i < 50 && !lost(); i++) await delay(100);
+  assert.ok(lost(), JSON.stringify(instructions));
+  assert.match(lost().value, /Recheck resources before continuing\./);
+  assert.equal(lost().sessionID, "parent");
+});
+
+test("the experimental.idle hook releases the session's membership", async (t) => {
+  const { hooks, turn, client, project } = await fixture(t);
+  await turn("parent");
+  await turn("peer");
+  await hooks.get("experimental.idle")({ sessionID: "parent" });
+  const sessions = (await change(client, project, "who", { id: "x", token: "t", label: "x" })).sessions;
+  assert.deepEqual(
+    sessions.map((s) => s.id),
+    ["peer"],
+  );
+});
+
 test("repeated identical coord_who answers gain waiting guidance and a changed answer resets it", async (t) => {
   const { tools, turn, feed, clock } = await fixture(t);
   const who = async () => (await invoke(tools, "coord_who", "parent")).content;
@@ -1147,4 +1205,116 @@ test("a waiting claim reports a veto through progress and reserves nothing until
   assert.deepEqual(Object.keys(record.paths), [], "A waiting claim must reserve nothing while the veto stands");
   await invoke(tools, "coord_share", "parent");
   assert.match((await pending).content, /Reserved held\.txt/);
+});
+
+test("a wait:true claim stays pending on a waiting reply until admission", async (t) => {
+  const { tools, turn, feed, clock } = await fixture(t, { join: "ask" });
+  await turn("parent");
+  await turn("peer");
+  const ctl = new AbortController();
+  t.after(() => ctl.abort());
+  const pending = tools
+    .get("coord_claim")
+    .execute(
+      { paths: ["mine.txt"], wait: true },
+      { sessionID: "peer", signal: ctl.signal, progress: async () => {} },
+    );
+  let settled = false;
+  pending.then(
+    () => (settled = true),
+    () => (settled = true),
+  );
+  await delay(300);
+  assert.equal(settled, false, "An unadmitted session's waiting claim must stay pending instead of returning");
+  clock.parent = { busy: 1, idle: 2 };
+  await new Promise((handled) =>
+    feed.enqueue({ event: { type: "session.idle", data: { sessionID: "parent" } }, handled }),
+  );
+  assert.match((await pending).content, /Reserved mine\.txt/);
+});
+
+test("execute.after survives a failed member lookup and pending work still settles", async (t) => {
+  const { hooks, tools, turn, client, project, directory } = await fixture(t);
+  await turn("parent");
+  await hooks.get("evaluate")({
+    action: "edit",
+    sessionID: "parent",
+    resources: ["mine.txt"],
+    effect: "ask",
+    source: { type: "tool", messageID: "m", id: "c1" },
+  });
+  await rm(directory, { recursive: true, force: true });
+  const rejected = hooks
+    .get("evaluate")({ action: "edit", sessionID: "ghost", resources: ["x.txt"], effect: "ask" })
+    .catch(() => {});
+  const after = hooks.get("execute.after")({
+    tool: "edit",
+    sessionID: "ghost",
+    messageID: "m2",
+    id: "c2",
+    status: "completed",
+    result: { content: "ok" },
+  });
+  await after;
+  await rejected;
+  await mkdir(directory);
+  execFileSync("git", ["init", "--quiet", directory]);
+  await hooks.get("execute.after")({
+    tool: "edit",
+    sessionID: "parent",
+    messageID: "m",
+    id: "c1",
+    status: "completed",
+    result: { content: "ok" },
+  });
+  assert.match(
+    (await invoke(tools, "coord_exclusive", "child", { mode: "work", reason: "Next" }, AbortSignal.timeout(1500)))
+      .content,
+    /^Project exclusive/,
+    "A member rejection must not leave the earlier stage blocking exclusivity",
+  );
+  assert.deepEqual(JSON.parse(await client.hget(project, "parent")).pending, {});
+});
+
+test("an oversized path is a validation error, not a raw failure or an outage", async (t) => {
+  const { tools, turn } = await fixture(t);
+  await turn("parent");
+  await assert.rejects(
+    invoke(tools, "coord_claim", "parent", { paths: ["x".repeat(5000)] }),
+    /Invalid input: each coordinated path must be at most 4096 bytes\./,
+  );
+  assert.match((await invoke(tools, "coord_claim", "parent", { paths: ["fine.txt"] })).content, /Reserved/);
+});
+
+test("waiting and occupied messages name the blocker and the remaining lease", async (t) => {
+  const { tools, turn, client, project } = await fixture(t, { join: "ask" });
+  await turn("parent");
+  await turn("peer");
+  const blocked = await invoke(tools, "coord_claim", "peer", { paths: ["mine.txt"] });
+  assert.match(blocked.content, /Another session is active: parent\./);
+  await client.hset(
+    project,
+    "zombie",
+    JSON.stringify({ token: "old", state: "active", label: "zombie", kept: {}, pending: {}, paths: [] }),
+  );
+  await client.call("HPEXPIRE", project, "300", "FIELDS", "1", "zombie");
+  const before = (await client.call("HPTTL", project, "FIELDS", "1", "zombie"))[0];
+  const event = await turn("zombie");
+  const message = event.system.map((entry) => entry.text).join("\n");
+  const remaining = Number(/(\d+)s of lease remaining/.exec(message)?.[1]);
+  const expected = Math.ceil(before / 1000);
+  assert.ok(remaining >= expected - 2 && remaining <= expected, message);
+});
+
+test("an exclusivity holder re-requesting exclusivity is refused as a duplicate", async (t) => {
+  const { tools, turn } = await fixture(t);
+  await turn("parent");
+  assert.match(
+    (await invoke(tools, "coord_exclusive", "parent", { mode: "work", reason: "First" })).content,
+    /exclusive/,
+  );
+  assert.match(
+    (await invoke(tools, "coord_exclusive", "parent", { mode: "work", reason: "Again" })).content,
+    /already requested/,
+  );
 });

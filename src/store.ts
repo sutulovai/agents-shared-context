@@ -56,23 +56,33 @@ export interface Reply {
   reason?: string;
   statusDue?: boolean;
   pending?: string[];
+  leaseMs?: number;
 }
 
-// Redis 7.4 field expiration lets each session disappear independently, even when other sessions stay busy.
 const transact = `
 local key, op, id, token, label, ttl = KEYS[1], unpack(ARGV,1,5)
-local function answer(status, sessions, owner, path, reason, ownerLabel, statusDue, pending)
-  return cjson.encode({status=status, sessions=sessions, owner=owner, path=path, reason=reason, label=ownerLabel,statusDue=statusDue,pending=pending})
+local function answer(status, sessions, owner, path, reason, ownerLabel, statusDue, pending, lease)
+  return cjson.encode({status=status, sessions=sessions, owner=owner, path=path, reason=reason, label=ownerLabel,statusDue=statusDue,pending=pending,leaseMs=lease})
 end
 local function nowMs()
   local time=redis.call('TIME')
   return tonumber(time[1])*1000+math.floor(tonumber(time[2])/1000)
 end
 local function hasWork(row) for _,list in pairs(row.pending) do if #list>0 then return true end end return false end
+local function normalize(row)
+  row.kept=type(row.kept)=='table' and row.kept or {}
+  row.pending=type(row.pending)=='table' and row.pending or {}
+  row.paths=type(row.paths)=='table' and row.paths or {}
+  row.keptOrder=type(row.keptOrder)=='table' and row.keptOrder or {}
+  if next(row.kept) and #row.keptOrder==0 then
+    for f in pairs(row.kept) do table.insert(row.keptOrder,f) end
+  end
+  return row
+end
 local value=redis.call('HGET',key,id)
-local self=value and cjson.decode(value)
+local self=value and normalize(cjson.decode(value))
 if self and self.token~=token and (op=='join' or op=='parallel') then
-  if self.policy or not hasWork(self) then return answer('occupied') end
+  if self.policy or not hasWork(self) then return answer('occupied',nil,nil,nil,nil,nil,nil,nil,redis.call('HPTTL',key,'FIELDS',1,id)[1]) end
   self.token=token
   self.label=label
 end
@@ -115,11 +125,11 @@ if self and self.projectWaitUntil and (op=='parallel' or op=='claim' or op=='sta
   self.projectWaitUntil=nil
   self.projectWaitRequest=nil
   redis.call('HSET',key,id,cjson.encode(self))
+  redis.call('HPEXPIRE',key,ttl,'FIELDS',1,id)
 end
 local paths={}
 local call=ARGV[6]
 for i=10,#ARGV do paths[ARGV[i]]=true end
--- Exclusive work mode drains peers first, so their earlier file claims must not block the owner.
 local override=self and self.policy and self.policy.phase=='exclusive' and self.policy.mode=='work'
 local peers={}
 local gate, gateOwner, gateLabel, draining
@@ -131,7 +141,7 @@ end
 if op=='who' or op=='join' or op=='parallel' or op=='exclusive' or op=='claim' or op=='stage' or op=='probe' or op=='project-probe' then
   local rows=redis.call('HGETALL',key)
   for i=1,#rows,2 do
-    local p=cjson.decode(rows[i+1])
+    local p=normalize(cjson.decode(rows[i+1]))
     if p.policy then gate=p.policy; gateOwner=rows[i]; gateLabel=p.label end
     if (op=='exclusive' or op=='who') and (hasWork(p) or (p.kept['build:checkout'] and not (rows[i]==id and p.policy and p.policy.phase=='exclusive'))) then draining=rows[i] end
     if op=='who' or (rows[i]~=id and p.state=='active') then
@@ -170,7 +180,7 @@ if op=='project-probe' then
 end
 if op=='probe' then
   if not self or self.state~='active' then return answer('waiting') end
-  if gate and gateOwner~=id and (gate.phase=='pending' or gate.mode~='stable-build' or not paths['build:checkout']) then
+  if gate and gateOwner~=id and (gate.phase=='pending' or gate.mode~='stable-build') then
     return answer('read-only',nil,gateOwner,nil,gate.reason,gateLabel)
   end
   return answer('ok')
@@ -181,6 +191,12 @@ local function collect(set)
   for f in pairs(set) do table.insert(result,f) end
   table.sort(result)
   return result
+end
+local function keep(row,f)
+  if not row.kept[f] then
+    row.kept[f]=true
+    table.insert(row.keptOrder,f)
+  end
 end
 local status='ok'
 if op=='parallel' or op=='join' then
@@ -195,7 +211,7 @@ elseif op=='exclusive' then
   self.policy=self.policy or {request=call,mode=ARGV[7],reason=ARGV[8],phase='pending'}
   if not draining then self.policy.phase='exclusive' end
   status=self.policy.phase
-  if status=='exclusive' and self.policy.mode=='stable-build' then self.kept['build:checkout']=true end
+  if status=='exclusive' and self.policy.mode=='stable-build' then keep(self,'build:checkout') end
 elseif op=='share' then
   if not self.policy or self.policy.request~=call then return answer('lost') end
   if self.policy.mode=='stable-build' and self.policy.phase=='exclusive' then self.kept['build:checkout']=nil end
@@ -206,7 +222,7 @@ elseif op=='claim' or op=='stage' then
   if ARGV[9]~='' and (not gate or gateOwner~=id or gate.request~=ARGV[9] or gate.phase~='exclusive') then return answer('lost') end
   if self.state~='active' then return answer('waiting') end
   if op=='claim' then
-    for f in pairs(paths) do self.kept[f]=true end
+    for f in pairs(paths) do keep(self,f) end
   else
     local count=0
     for _ in pairs(self.pending) do count=count+1 end
@@ -216,14 +232,26 @@ elseif op=='claim' or op=='stage' then
   end
   status='acquired'
 elseif op=='finish' or op=='abandon' then
-  if op=='finish' then for _,f in ipairs(self.pending[call] or {}) do self.kept[f]=true end end
+  if op=='finish' then for _,f in ipairs(self.pending[call] or {}) do keep(self,f) end end
   self.pending[call]=nil
 end
 local all={}
 for f in pairs(self.kept) do all[f]=true end
 for _,pending in pairs(self.pending) do for _,f in ipairs(pending) do all[f]=true end end
+while true do
+  local total=0
+  for _ in pairs(all) do total=total+1 end
+  if total<=256 then break end
+  local oldest=table.remove(self.keptOrder,1)
+  if oldest==nil then break end
+  if self.kept[oldest] then
+    self.kept[oldest]=nil
+    all={}
+    for f in pairs(self.kept) do all[f]=true end
+    for _,pending in pairs(self.pending) do for _,f in ipairs(pending) do all[f]=true end end
+  end
+end
 self.paths=collect(all)
-if #self.paths>256 then return answer('full') end
 redis.call('HSET',key,id,cjson.encode(self))
 redis.call('HPEXPIRE',key,ttl,'FIELDS',1,id)
 local statusDue=call=='status-reminder' and status=='active' and hasActivePeer and statusStale(self.reportedStatus)
@@ -235,6 +263,8 @@ if op=='join' or op=='parallel' then
 end
 return answer(status,peers,status=='read-only' and gateOwner or (status=='pending' and draining or nil),nil,status=='read-only' and gate.reason or nil,status=='read-only' and gateLabel or nil,statusDue or nil,selfPending)
 `;
+
+type ScriptClient = Redis & { coordTransact?: (...args: unknown[]) => Promise<unknown> };
 
 export async function change(
   redis: Redis,
@@ -255,9 +285,11 @@ export async function change(
   ) {
     throw new RangeError("Invalid lease duration or resource set");
   }
-  const raw = await redis.eval(
-    transact,
-    1,
+  const client = redis as ScriptClient;
+  if (!client.coordTransact) {
+    client.defineCommand("coordTransact", { numberOfKeys: 1, lua: transact });
+  }
+  const raw = await client.coordTransact!(
     key,
     op,
     owner.id,

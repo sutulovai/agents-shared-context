@@ -26,6 +26,42 @@ test("managed mode rejects remote Docker contexts before container operations", 
     assert.throws(() => localDockerHost(endpoint), /local/i);
   }
 });
+test("command timeout disconnects a cached ready client so the next get reconnects", async () => {
+  const conn = new RedisConnection({ managed: false, port: 6390 });
+  const events = [];
+  const wedged = {
+    status: "ready",
+    on() {},
+    disconnect() {
+      events.push("disconnect");
+    },
+    sendCommand() {
+      return Promise.reject(new Error("Command timed out"));
+    },
+  };
+  conn.client = wedged;
+  try {
+    const first = await conn.get();
+    assert.equal(first, wedged);
+    await assert.rejects(first.sendCommand(), /Command timed out/i);
+    const second = await conn.get();
+    assert.notEqual(second, wedged);
+    assert.deepEqual(events, ["disconnect"]);
+    await second.set("probe", "1");
+    assert.equal(await second.get("probe"), "1");
+  } finally {
+    conn.close();
+  }
+});
+test("failed connect backs off briefly before the next attempt", async () => {
+  const conn = new RedisConnection({ managed: false, port: 1 });
+  try {
+    await assert.rejects(conn.get(), (error) => !error.message.includes("Redis unavailable"));
+    await assert.rejects(conn.get(), /Redis unavailable; retrying shortly/);
+  } finally {
+    conn.close();
+  }
+});
 test("managed mode fails with a clear error and creates nothing when the Docker socket is unreachable", async () => {
   const previous = process.env.DOCKER_HOST;
   process.env.DOCKER_HOST = "unix:///nonexistent-asc/docker.sock";

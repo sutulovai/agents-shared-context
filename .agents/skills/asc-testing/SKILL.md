@@ -56,7 +56,7 @@ What `fixture(t, options)` gives a test, and what tripped tests that ignored it:
 - The plugin talks to Redis through a proxy inside the test. `setOnline(false)` imitates an outage; the plugin refuses new connections for two seconds after a failure, so wait about 2.3 seconds before expecting a recovery.
 - `directory`, `client` and `project` let a test read or delete Redis state directly. `del(project)` imitates a lease that expired while the laptop slept.
 - `cleanup()` unloads the plugin once. A test that calls it must still get the unload from the hook; the hook reuses the same promise.
-- A second top-level session waits by default, because admission asks the user. Use the session ID `child` when a test needs a second session that is already admitted in parallel.
+- A second top-level session is admitted in parallel by default and does not wait for admission. Pass `join: "ask"` in the fixture options to reproduce the wait prompt; the session ID `child` is admitted in parallel even then.
 - `invoke(tools, name, sessionId, input, signal)` calls a tool. Define helpers before the first `test()` call: a `const` at the end of the file is still uninitialized when tests run, and every test that uses it fails with `ReferenceError`.
 
 Resource keys look like `file:src/a.ts@1a2b3c4d`: the suffix identifies the working tree. A test that compares keys strips the suffix; a test that only needs the path uses `startsWith`. Session IDs are not hexadecimal; match them with `[A-Za-z0-9]{6}`.

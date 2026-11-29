@@ -39,7 +39,6 @@ async function prospectivePath(file: string): Promise<string> {
   }
 }
 
-// Linked worktrees share a project but hold different files, so a resource names its working tree too.
 export const treeId = (scope: Scope) => createHash("sha256").update(scope.root).digest("hex").slice(0, 8);
 
 async function resource(scope: Scope, file: string) {
@@ -52,10 +51,19 @@ async function resource(scope: Scope, file: string) {
   return { key: `file:${relative.normalize("NFC").toLowerCase()}@${treeId(scope)}`, absolute };
 }
 
+async function resolveResources(scope: Scope, files: readonly string[]) {
+  const results = await Promise.allSettled(files.map((file) => resource(scope, file)));
+  return {
+    resolved: results.flatMap((r) => (r.status === "fulfilled" ? [r.value] : [])),
+    rejected: results.flatMap((r) => (r.status === "rejected" ? [r.reason] : [])),
+  };
+}
+
 export async function fileResources(scope: Scope, files: readonly string[]): Promise<string[]> {
   if (!files.length || files.length > 256) throw new Error("Expected 1–256 file paths");
-  const resources = await Promise.all(files.map((file) => resource(scope, file)));
-  for (const { key, absolute } of resources) {
+  const { resolved, rejected } = await resolveResources(scope, files);
+  if (rejected.length) throw rejected[0];
+  for (const { key, absolute } of resolved) {
     const info = await stat(absolute).catch((e: NodeJS.ErrnoException) => {
       if (e.code === "ENOENT") return undefined;
       throw e;
@@ -66,14 +74,14 @@ export async function fileResources(scope: Scope, files: readonly string[]): Pro
       );
     }
   }
-  return [...new Set(resources.map((r) => r.key))];
+  return [...new Set(resolved.map((r) => r.key))];
 }
 
 export async function editResources(scope: Scope, files: readonly string[]) {
-  const results = await Promise.allSettled(files.map((file) => resource(scope, file)));
+  const { resolved, rejected } = await resolveResources(scope, files);
   return {
-    paths: [...new Set(results.flatMap((r) => (r.status === "fulfilled" ? [r.value.key] : [])))],
-    incomplete: results.some((r) => r.status === "rejected") || !results.length,
+    paths: [...new Set(resolved.map((r) => r.key))],
+    incomplete: rejected.length > 0 || !files.length,
   };
 }
 
@@ -84,8 +92,6 @@ export function isBuild(command: string): boolean {
   );
 }
 
-// Redirects, in-place editors and commands that create, replace or remove files. Output discarded to /dev/null
-// and descriptor duplication (2>&1) do not count.
 export function mayWrite(command: string): boolean {
   if (isBuild(command)) return false;
   const rest = command.replace(/>>?\s*\/dev\/null/g, "").replace(/\d*>&\d*/g, "");
