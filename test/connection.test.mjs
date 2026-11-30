@@ -27,7 +27,8 @@ test("managed mode rejects remote Docker contexts before container operations", 
   }
 });
 test("command timeout disconnects a cached ready client so the next get reconnects", async () => {
-  const conn = new RedisConnection({ managed: false, port: 6390 });
+  const port = Number(new URL(process.env.REDIS_URL ?? "redis://127.0.0.1:6379").port || 6379);
+  const conn = new RedisConnection({ managed: false, port });
   const events = [];
   const wedged = {
     status: "ready",

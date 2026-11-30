@@ -3,7 +3,16 @@ import { setTimeout as delay } from "node:timers/promises";
 import type { Plugin } from "@opencode/plugin";
 import { RedisConnection } from "./connection.js";
 import { editResources, fileResources, isBuild, locate, mayWrite, treeId, type Scope } from "./resources.js";
-import { change, statusFreshMs, type Operation, type Owner, type Policy, type Reply } from "./store.js";
+import {
+  change,
+  maxPaths,
+  pathByteLimit,
+  statusFreshMs,
+  type Operation,
+  type Owner,
+  type Policy,
+  type Reply,
+} from "./store.js";
 
 type ID = Parameters<Plugin.Context["session"]["get"]>[0]["sessionID"];
 type Member = {
@@ -32,26 +41,34 @@ const scopeError =
 const pathLimit = "Invalid input: each coordinated path must be at most 4096 bytes.";
 const key = "shared-context/status";
 
+const allowTools = (tools: Record<string, unknown>, allowed: readonly string[]) => {
+  for (const name of Object.keys(tools)) if (!allowed.includes(name)) delete tools[name];
+};
+
 type BlockStep =
   | { done: string }
   | { stop: true }
   | { retry: { blocked?: string; blocker: string; readOnly?: boolean } };
 
-const blockOn = async (
+export const blockOn = async (
   m: Member,
   signal: AbortSignal,
   context: { progress?: (update: { title: string }) => Promise<void> },
   options: {
+    maxMs?: number;
     cancelled: (blocked?: string) => string;
     recover: (error: unknown, blocked?: string) => Promise<string>;
     aborted: (error: unknown, blocked?: string) => Promise<string>;
     step: () => Promise<BlockStep>;
   },
 ): Promise<string> => {
+  const maxMs = options.maxMs ?? 300000;
+  const startedAt = Date.now();
   let blocked: string | undefined;
   let lastBlocker: string | undefined;
   try {
     while (!m.closed) {
+      if (Date.now() - startedAt >= maxMs) return options.cancelled(blocked);
       signal.throwIfAborted();
       let next: BlockStep;
       try {
@@ -340,8 +357,7 @@ export default {
         if (r.status === "active") {
           await recovered(id, m);
           if (projectWaits.has(id)) {
-            for (const name of Object.keys(event.tools))
-              if (name !== "coord_who" && name !== "coord_wait") delete event.tools[name];
+            allowTools(event.tools, ["coord_who", "coord_wait"]);
             event.system.push({ type: "text", text: "Call coord_wait to wait for the project." });
           } else if (r.statusDue && now - (m.statusReminderAt ?? -Infinity) >= statusFreshMs) {
             m.statusReminderAt = now;
@@ -354,10 +370,10 @@ export default {
         }
         if (r.status === "read-only") {
           const wait = projectWaits.has(id) || choices.get(id) === "wait";
-          const allowed = new Set(
+          allowTools(
+            event.tools,
             wait ? ["coord_wait", "coord_who"] : ["read", "glob", "grep", "coord_who", "coord_wait"],
           );
-          for (const name of Object.keys(event.tools)) if (!allowed.has(name)) delete event.tools[name];
           event.system.push({
             type: "text",
             text: wait
@@ -367,13 +383,12 @@ export default {
           return;
         }
         if (r.status !== "waiting") {
-          for (const name of Object.keys(event.tools)) if (name !== "coord_who") delete event.tools[name];
+          allowTools(event.tools, ["coord_who"]);
           event.system.push({ type: "text", text: describe(r, m) });
           return;
         }
         const wait = projectWaits.has(id) || choices.get(id) === "wait";
-        for (const name of Object.keys(event.tools))
-          if (name !== "coord_who" && (!wait || name !== "coord_wait")) delete event.tools[name];
+        allowTools(event.tools, wait ? ["coord_who", "coord_wait"] : ["coord_who"]);
         event.system.push({
           type: "text",
           text: wait
@@ -391,12 +406,20 @@ export default {
       let m: Member | undefined;
       try {
         m = await member(event.sessionID);
-        if (event.resources.length > 256) {
+        if (event.resources.length > maxPaths) {
           event.effect = "deny";
-          event.message = "Split this edit into at most 256 paths.";
+          event.message = `Split this edit into at most ${maxPaths} paths.`;
           return;
         }
-        const { paths, incomplete } = await editResources(m.scope, event.resources);
+        let paths: string[];
+        let incomplete: boolean;
+        try {
+          ({ paths, incomplete } = await editResources(m.scope, event.resources));
+        } catch (error) {
+          event.effect = "deny";
+          event.message = error instanceof Error && error.message ? error.message : "Invalid path";
+          return;
+        }
         if (incomplete && event.source?.type === "tool")
           m.notices.set(
             `${event.source.messageID}:${event.source.id}`,
@@ -728,7 +751,7 @@ export default {
           if (!m) return { content: scopeError };
           const input = raw as { paths: string[]; wait?: boolean };
           const requested = input.paths ?? [];
-          if (requested.some((f) => Buffer.byteLength(f) > 4096)) throw new Error(pathLimit);
+          if (requested.some((f) => Buffer.byteLength(f) > pathByteLimit)) throw new Error(pathLimit);
           const paths = await fileResources(m.scope, requested);
           if (input.wait) {
             const signal = AbortSignal.any([context.signal, stop.signal]);
@@ -783,7 +806,7 @@ export default {
           const m = await member(context.sessionID).catch(() => undefined);
           if (!m) return { content: scopeError };
           const requested = (raw as { paths?: string[] }).paths ?? [];
-          if (requested.some((f) => Buffer.byteLength(f) > 4096)) throw new Error(pathLimit);
+          if (requested.some((f) => Buffer.byteLength(f) > pathByteLimit)) throw new Error(pathLimit);
           const paths = requested.length ? await fileResources(m.scope, requested) : [];
           const established = m.joined;
           const projectWait = projectWaits.get(context.sessionID);

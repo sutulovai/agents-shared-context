@@ -4,6 +4,8 @@ import { realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 
+import { maxPaths } from "./store.js";
+
 const exec = promisify(execFile);
 export interface Scope {
   project: string;
@@ -60,7 +62,7 @@ async function resolveResources(scope: Scope, files: readonly string[]) {
 }
 
 export async function fileResources(scope: Scope, files: readonly string[]): Promise<string[]> {
-  if (!files.length || files.length > 256) throw new Error("Expected 1–256 file paths");
+  if (!files.length || files.length > maxPaths) throw new Error("Expected 1–256 file paths");
   const { resolved, rejected } = await resolveResources(scope, files);
   if (rejected.length) throw rejected[0];
   for (const { key, absolute } of resolved) {
@@ -79,6 +81,10 @@ export async function fileResources(scope: Scope, files: readonly string[]): Pro
 
 export async function editResources(scope: Scope, files: readonly string[]) {
   const { resolved, rejected } = await resolveResources(scope, files);
+  const invalid = rejected.find(
+    (error) => !(error instanceof Error && error.message === "Path outside this checkout"),
+  );
+  if (invalid) throw invalid;
   return {
     paths: [...new Set(resolved.map((r) => r.key))],
     incomplete: rejected.length > 0 || !files.length,

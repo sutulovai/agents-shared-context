@@ -7,7 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { Redis } from "ioredis";
-import plugin from "../dist/index.js";
+import plugin, { blockOn } from "../dist/index.js";
 import { locate } from "../dist/resources.js";
 import { change } from "../dist/store.js";
 
@@ -650,6 +650,41 @@ test("an edit touching a path outside the checkout carries the outside-checkout 
   assert.match(String(event.result.content), /Some paths are outside this checkout and not coordinated\./);
 });
 
+test("an edit containing an invalid path is denied instead of proceeding uncoordinated", async (t) => {
+  const { hooks, turn, client, project } = await fixture(t);
+  await turn("parent");
+  const edit = {
+    action: "edit",
+    sessionID: "parent",
+    resources: ["bad\npath.txt"],
+    effect: "ask",
+    source: { type: "tool", messageID: "m", id: "c1" },
+  };
+  await hooks.get("evaluate")(edit);
+  assert.equal(edit.effect, "deny");
+  assert.match(edit.message, /Invalid path/);
+  const mixed = {
+    action: "edit",
+    sessionID: "parent",
+    resources: ["fine.txt", "bad\npath.txt"],
+    effect: "ask",
+    source: { type: "tool", messageID: "m", id: "c1" },
+  };
+  await hooks.get("evaluate")(mixed);
+  assert.equal(mixed.effect, "deny");
+  assert.match(mixed.message, /Invalid path/);
+  const outside = {
+    action: "edit",
+    sessionID: "parent",
+    resources: ["../outside.txt"],
+    effect: "ask",
+    source: { type: "tool", messageID: "m", id: "c1" },
+  };
+  await hooks.get("evaluate")(outside);
+  assert.equal(outside.effect, "ask");
+  assert.deepEqual(JSON.parse(await client.hget(project, "parent")).pending, {});
+});
+
 test("a veto that Redis no longer holds does not block its own owner", async (t) => {
   const { tools, hooks, turn, client, project } = await fixture(t);
   await turn("parent");
@@ -1172,6 +1207,50 @@ test("cancelling a waiting claim resolves and reserves nothing", async (t) => {
   assert.match(result.content, /held\.txt is held by parent/);
   const record = JSON.parse(await client.hget(project, "child"));
   assert.deepEqual(Object.keys(record.paths), [], "A cancelled waiting claim must hold no paths");
+});
+
+test("a Redis outage during a waiting claim returns the unavailability message and reserves nothing", async (t) => {
+  const { tools, turn, client, project, setOnline } = await fixture(t);
+  await turn("parent");
+  await turn("child");
+  await invoke(tools, "coord_claim", "parent", { paths: ["held.txt"] });
+  const ctl = new AbortController();
+  t.after(() => ctl.abort());
+  const pending = tools
+    .get("coord_claim")
+    .execute({ paths: ["held.txt"], wait: true }, { sessionID: "child", signal: ctl.signal });
+  await delay(100);
+  setOnline(false);
+  assert.match((await pending).content, /unavailable/i);
+  const record = JSON.parse(await client.hget(project, "child"));
+  assert.deepEqual(Object.keys(record.paths), [], "An outage mid-wait must reserve nothing");
+});
+
+test("blockOn gives up after maxMs and returns the cancellation result", { timeout: 5000 }, async (t) => {
+  const ctl = new AbortController();
+  t.after(() => ctl.abort());
+  const run = (maxMs, steps) =>
+    blockOn(
+      { closed: false },
+      ctl.signal,
+      {},
+      {
+        maxMs,
+        cancelled: (blocked) => `cancelled:${blocked}`,
+        recover: async () => "recover",
+        aborted: async () => "aborted",
+        step: async () => {
+          steps.push(1);
+          return { retry: { blocked: "held by parent", blocker: "parent" } };
+        },
+      },
+    );
+  const immediate = [];
+  assert.equal(await run(0, immediate), "cancelled:undefined");
+  assert.deepEqual(immediate, []);
+  const steps = [];
+  assert.equal(await run(30, steps), "cancelled:held by parent");
+  assert.deepEqual(steps, [1]);
 });
 
 test("a waiting claim reports a veto through progress and reserves nothing until it ends", async (t) => {

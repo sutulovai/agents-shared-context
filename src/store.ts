@@ -10,11 +10,14 @@ export interface Participant {
   label: string;
   state: "active" | "waiting";
   paths: string[];
+  pathsTotal?: number;
   expiresInMs: number;
   policy?: Policy & { scope: "project"; phase: "pending" | "exclusive" };
   reportedStatus?: { text: string; reference?: string; updatedAt: number; stale: boolean };
 }
 export const statusFreshMs = 600000;
+export const maxPaths = 256;
+export const pathByteLimit = 4096;
 export interface Policy {
   mode: "work" | "stable-build";
   reason: string;
@@ -159,7 +162,10 @@ if op=='who' or op=='join' or op=='parallel' or op=='exclusive' or op=='claim' o
       elseif op=='who' or op=='join' then
         local report=op=='who' and p.reportedStatus or nil
         if report then report.stale=statusStale(report) end
-        table.insert(peers,{id=rows[i],label=p.label,state=p.state,paths=p.paths,
+        local shown={}
+        for i=1,math.min(8,#p.paths) do shown[i]=p.paths[i] end
+        table.insert(peers,{id=rows[i],label=p.label,state=p.state,paths=shown,
+          pathsTotal=#p.paths,
           reportedStatus=report,
           policy=p.policy and {scope='project',mode=p.policy.mode,reason=p.policy.reason,phase=p.policy.phase},
           expiresInMs=redis.call('HPTTL',key,'FIELDS',1,rows[i])[1]})
@@ -228,6 +234,12 @@ elseif op=='claim' or op=='stage' then
     for _ in pairs(self.pending) do count=count+1 end
     if count>=32 and not self.pending[call] then return answer('full') end
     for _,f in ipairs(self.pending[call] or {}) do paths[f]=true end
+    local union={}
+    for f in pairs(paths) do union[f]=true end
+    for _,pending in pairs(self.pending) do for _,f in ipairs(pending) do union[f]=true end end
+    local total=0
+    for _ in pairs(union) do total=total+1 end
+    if total>256 then return answer('full') end
     if next(paths) then self.pending[call]=collect(paths) else self.pending[call]=nil end
   end
   status='acquired'
@@ -280,8 +292,8 @@ export async function change(
   if (
     !Number.isSafeInteger(ttl) ||
     ttl < 1 ||
-    paths.length > 256 ||
-    paths.some((f) => !f || Buffer.byteLength(f) > 4096)
+    paths.length > maxPaths ||
+    paths.some((f) => !f || Buffer.byteLength(f) > pathByteLimit)
   ) {
     throw new RangeError("Invalid lease duration or resource set");
   }

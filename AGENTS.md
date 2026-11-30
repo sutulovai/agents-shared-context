@@ -31,7 +31,7 @@ openspec validate --all --strict
 - A behaviour change ships with an OpenSpec change in the same task, and the README sentence it makes untrue is fixed in the same task. Archive the change when done.
 - Prove a Lua or wiring change with a test that failed first. A green suite is not evidence for a change that only a real session can show: add or extend a scenario.
 - Before a commit, review the change twice on the same files and merge the findings: OCR in delegation mode (`ocr delegate preview`, then `ocr delegate rule`), then the `ponytail-review` skill. The steps are in skill `asc-development`.
-- Never commit or push unless the user asks in this conversation. Report the branch and offer. After every push, rebuild the local plugin with `npm run build`: the owner's OpenCode loads the plugin from this working tree, so pushed code is not running until `dist/` is rebuilt.
+- Never commit or push unless the user asks in this conversation. Report the branch and offer. After every push, rebuild and reinstall the local plugin with `npm ci --ignore-scripts && npm run build`: the owner's OpenCode loads the plugin from this working tree, so pushed code (and any changed dependencies) is not running until the working tree is reinstalled and `dist/` is rebuilt.
 - Do not start live-model runs or subagents without the user's choice of model.
 - Verify on the user's own machine (macOS) by default. Run checks in a Linux container only when the change is Linux-specific, when CI failed on Linux, or when the user asks. Say which platform a result was observed on.
 - Leave no Docker containers, no OpenCode sessions and no temporary directories behind. Check `docker ps -a` for `agents-shared-context-*` after the managed tests and after any subagent that ran tests.

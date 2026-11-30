@@ -100,7 +100,7 @@ Working in the repository as an agent:
 
 The package is public and pinned to one OpenCode version.
 
-- `peerDependencies["@opencode/plugin"]` is the version every check ran against. Changing it means re-running every layer.
+- `@opencode/plugin` is imported type-only, so the package carries no `peerDependencies`; the `devDependencies` entry pins the version every check runs against. Changing it means re-running every layer.
 - `test/suite.mjs` asserts the exact file list of the packed tarball. A new file under `dist/` must be added there, or the suite fails at the allowlist.
 - The consumer install in the suite runs with `--ignore-scripts`. So does `npm ci`. Nothing in this package needs an install script.
 - Before proposing a commit, run `npm run check:public`. It fails on home-directory paths, internal hostnames, key patterns, access tokens and live session identifiers in any tracked or untracked file.

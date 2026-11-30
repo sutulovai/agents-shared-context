@@ -353,8 +353,37 @@ test("claim evicts oldest kept beyond 256 paths", async () => {
   assert.equal(row.keptOrder.length, 256);
   assert.deepEqual(row.keptOrder, claimed.slice(44));
   assert.deepEqual(Object.keys(row.kept).sort(), claimed.slice(44));
-  assert.deepEqual((await run("who", a)).sessions.find((s) => s.id === a.id).paths, claimed.slice(44));
+  const report = (await run("who", a)).sessions.find((s) => s.id === a.id);
+  assert.deepEqual(report.paths, claimed.slice(44, 52));
+  assert.equal(report.pathsTotal, 256);
   await run("leave", a);
+});
+
+test("who caps each peer's path list at eight entries and reports the total", async () => {
+  await run("parallel", a);
+  await run("parallel", b);
+  await run(
+    "claim",
+    a,
+    Array.from({ length: 10 }, (_, i) => `who8-${String(i).padStart(2, "0")}`),
+  );
+  const report = (await run("who", b)).sessions.find((s) => s.id === a.id);
+  assert.deepEqual(report.paths, [
+    "who8-00",
+    "who8-01",
+    "who8-02",
+    "who8-03",
+    "who8-04",
+    "who8-05",
+    "who8-06",
+    "who8-07",
+  ]);
+  assert.equal(report.pathsTotal, 10);
+  await run("claim", b, ["who8-single"]);
+  const small = (await run("who", a)).sessions.find((s) => s.id === b.id);
+  assert.equal(small.pathsTotal, 1);
+  assert.deepEqual(small.paths, ["who8-single"]);
+  await Promise.all([a, b].map((o) => run("leave", o)));
 });
 
 test("claims hold at exactly 256 paths and the 257th evicts the oldest", async () => {
@@ -363,7 +392,9 @@ test("claims hold at exactly 256 paths and the 257th evicts the oldest", async (
   for (const f of files.slice(0, 256)) assert.equal((await run("claim", a, [f])).status, "acquired");
   const row = JSON.parse(await redis.hget(key, a.id));
   assert.deepEqual(row.keptOrder, files.slice(0, 256));
-  assert.equal((await run("who", a)).sessions.find((s) => s.id === a.id).paths.length, 256);
+  const report = (await run("who", a)).sessions.find((s) => s.id === a.id);
+  assert.deepEqual(report.paths, files.slice(0, 8));
+  assert.equal(report.pathsTotal, 256);
   assert.equal((await run("claim", a, [files[256]])).status, "acquired");
   const after = JSON.parse(await redis.hget(key, a.id));
   assert.deepEqual(after.keptOrder, files.slice(1));
@@ -376,6 +407,37 @@ test("a 33rd pending call exceeds the staging cap and is refused", async () => {
     assert.equal((await call("stage", a, `call-${i}`, [`p-${i}`])).status, "acquired");
   }
   assert.equal((await call("stage", a, "call-33", ["p-33"])).status, "full");
+  await run("leave", a);
+});
+
+test("staging pending paths past the combined cap is refused with full", async () => {
+  await run("parallel", a);
+  const staged = Array.from({ length: 256 }, (_, i) => `pend-${String(i + 1).padStart(3, "0")}`);
+  assert.equal((await call("stage", a, "one", staged)).status, "acquired");
+  assert.equal((await call("stage", a, "two", ["pend-over"])).status, "full");
+  const row = JSON.parse(await redis.hget(key, a.id));
+  assert.deepEqual(Object.keys(row.pending), ["one"]);
+  assert.deepEqual(row.pending.one, staged);
+  await run("leave", a);
+  const near = { id: "session-near", token: "near", label: "Boundary" };
+  await run("parallel", near);
+  assert.equal((await call("stage", near, "one", staged.slice(0, 255))).status, "acquired");
+  assert.equal((await call("stage", near, "two", ["pend-last"])).status, "acquired");
+  const report = (await run("who", near)).sessions.find((s) => s.id === near.id);
+  assert.deepEqual(report.paths, staged.slice(0, 8));
+  assert.equal(report.pathsTotal, 256);
+  await run("leave", near);
+});
+
+test("a pending path survives eviction pressure", async () => {
+  await run("parallel", a);
+  assert.equal((await call("stage", a, "edit", ["busy"])).status, "acquired");
+  for (let i = 1; i <= 300; i++) {
+    assert.equal((await run("claim", a, [`flood-${String(i).padStart(3, "0")}`])).status, "acquired");
+  }
+  const row = JSON.parse(await redis.hget(key, a.id));
+  assert.equal(row.paths.length, 256);
+  assert.ok(row.paths.includes("busy"));
   await run("leave", a);
 });
 

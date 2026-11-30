@@ -8,12 +8,17 @@ Let independent OpenCode sessions discover active work and reserve shared files 
 
 ### Requirement: Project-scoped activity
 
-The plugin SHALL report active participating sessions, their short task labels, and their claimed files within the calling session's project. Activity records SHALL expire. The plugin SHALL NOT store prompts, file contents, credentials, or owner tokens in user-visible reports.
+The plugin SHALL report active participating sessions, their short task labels, and their claimed files within the calling session's project, listing at most the first eight recorded paths per session plus the total count. Activity records SHALL expire. The plugin SHALL NOT store prompts, file contents, credentials, or owner tokens in user-visible reports.
 
 #### Scenario: Same directory name in different projects
 
 - **WHEN** two unrelated repositories have the same directory name
 - **THEN** their sessions and claims remain separate
+
+#### Scenario: Long path list is capped
+
+- **WHEN** a session's row records ten distinct paths and another session calls `coord_who`
+- **THEN** the report lists the first eight paths for that session and carries the total count of ten
 
 ### Requirement: Atomic file claims
 
@@ -113,7 +118,7 @@ On the first coordinated operation of a top-level session, the plugin SHALL join
 
 ### Requirement: Waiting for held resources
 
-`coord_wait` SHALL block until admission and, for a session that is already working in parallel, until no other session holds the requested paths. It SHALL take no path itself. Cancelling it SHALL NOT end the membership of a session that was already working. A session that wants the held paths for itself should use an explicit `coord_claim` with `wait: true`, which retries the atomic claim and reserves a freed path without a wake-then-claim race.
+`coord_wait` SHALL block until admission and, for a session that is already working in parallel, until no other session holds the requested paths, ending no later than five minutes after the call started with its cancellation result. It SHALL take no path itself. Cancelling it SHALL NOT end the membership of a session that was already working. A session that wants the held paths should use `coord_claim` with `wait: true`.
 
 #### Scenario: Parallel session waits for a held file
 
@@ -124,6 +129,11 @@ On the first coordinated operation of a top-level session, the plugin SHALL join
 
 - **WHEN** a file wait completes
 - **THEN** the result says the files are not reserved and advises re-reading and claiming them before editing
+
+#### Scenario: Wait ends at the deadline
+
+- **WHEN** a blocked `coord_wait` reaches the five-minute bound without completing
+- **THEN** the call returns its cancellation result naming the last blocking status, and the session may call it again
 
 ### Requirement: Settled calls before new operations
 
@@ -418,7 +428,7 @@ When `coord_who` has returned the same answer for three consecutive calls within
 
 ### Requirement: Blocking explicit claims
 
-An explicit `coord_claim` MAY carry `wait: true`. When a requested path is held by another session, or the session is not yet admitted, the tool result SHALL stay pending instead of returning a conflict: it SHALL retry the same atomic claim at a regular interval until the attempt succeeds or admission completes. Without `wait`, `coord_claim` SHALL behave exactly as before. A waiting claim SHALL be subject to the same bounds, policies and conflict rules as an immediate claim.
+An explicit `coord_claim` MAY carry `wait: true`. When a requested path is held by another session, or the session is not yet admitted, the tool result SHALL stay pending instead of returning a conflict: it SHALL retry the same atomic claim until it succeeds, admission completes, or five minutes pass, after which it returns its cancellation result. Without `wait`, `coord_claim` SHALL behave exactly as before. A waiting claim keeps an immediate claim's bounds and conflict rules.
 
 #### Scenario: Parallel session blocks on a held file
 
@@ -455,6 +465,11 @@ An explicit `coord_claim` MAY carry `wait: true`. When a requested path is held 
 - **WHEN** a session that has not been admitted calls `coord_claim` with `wait: true` while another session is active
 - **THEN** the call stays pending until admission and then reserves the requested paths
 
+#### Scenario: Claim ends at the deadline
+
+- **WHEN** a pending `wait: true` claim reaches the five-minute bound without reserving
+- **THEN** the result reports cancellation with the last blocking status and no path is reserved
+
 ### Requirement: Self-describing pending locks
 
 A pending exclusivity policy SHALL be explainable from `coord_who` alone: for a session whose policy is pending, the report SHALL name the session whose recorded in-flight work still drains the grant, and that session's report SHALL show the pending work. Resolution of a pending lock SHALL NOT depend on any single process's memory.
@@ -485,7 +500,7 @@ A stored participant row MAY lack the `kept`, `keptOrder`, `pending` or `paths` 
 
 ### Requirement: Bounded per-session path tracking
 
-A session's row SHALL record its kept claims in acquisition order and SHALL track at most 256 distinct paths, counting kept claims and in-flight pending calls. Pushing the row past that count SHALL evict the oldest kept claims until it fits, and the operation SHALL still succeed. A path held by in-flight pending work SHALL NOT be evicted. Staging a 33rd distinct pending call SHALL return `full`, and joining a project that already holds 128 session rows SHALL return `full`.
+A session's row SHALL record its kept claims in acquisition order and SHALL track at most 256 distinct paths, counting kept claims and in-flight pending calls. Pushing kept claims past the count SHALL evict the oldest kept claims until it fits, and the operation SHALL still succeed. A path held by in-flight pending work SHALL NOT be evicted; pending paths beyond the cap SHALL be refused with `full`, as SHALL a 33rd distinct pending call or joining a project holding 128 session rows.
 
 #### Scenario: Claiming beyond 256 paths evicts the oldest claims
 
@@ -502,6 +517,16 @@ A session's row SHALL record its kept claims in acquisition order and SHALL trac
 - **WHEN** a session stages 32 distinct calls and then stages a 33rd
 - **THEN** the 33rd stage is refused with `full`
 
+#### Scenario: Pending paths beyond the cap are refused
+
+- **WHEN** a session's recorded pending calls already cover 256 distinct paths and it stages one more distinct path
+- **THEN** the stage is refused with `full` and every earlier pending path stays recorded
+
+#### Scenario: Pending path survives eviction pressure
+
+- **WHEN** a session holds one pending path and then claims 300 distinct files in successive operations
+- **THEN** the claims succeed by evicting kept claims and the pending path stays recorded
+
 #### Scenario: Membership cap
 
 - **WHEN** 128 session rows exist in the project and a 129th session arrives
@@ -509,12 +534,17 @@ A session's row SHALL record its kept claims in acquisition order and SHALL trac
 
 ### Requirement: Input validation refusals
 
-A request that fails the plugin's own input limits — a lease duration below one millisecond or a coordinated path larger than 4096 bytes — SHALL be refused with a validation message that names the offending input. It SHALL NOT surface as the unavailability notice or as a raw filesystem error.
+A request that fails the plugin's own input limits — a lease duration below one millisecond or a coordinated path larger than 4096 bytes — SHALL be refused with a message naming the offending input, never the unavailability notice or a raw filesystem error. An edit evaluation whose resources fail path validation, for example on a control character, SHALL deny the edit with that message instead of letting it proceed uncoordinated.
 
 #### Scenario: Oversized claim path
 
 - **WHEN** `coord_claim` is called with a path larger than 4096 bytes
 - **THEN** the tool is refused with a validation message naming the path limit, and the session can claim ordinary paths afterwards
+
+#### Scenario: Invalid edit path denies the edit
+
+- **WHEN** a tool-call edit evaluation receives a path containing a control character
+- **THEN** the edit is denied with the validation message and no reservation records the invalid path
 
 ### Requirement: Outside-checkout notice
 

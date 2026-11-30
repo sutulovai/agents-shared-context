@@ -29,14 +29,6 @@
     "test:acceptance": "node test/suite.mjs",
     "prepack": "npm run build"
   },
-  "peerDependencies": {
-    "@opencode/plugin": "2.3.2"
-  },
-  "peerDependenciesMeta": {
-    "@opencode/plugin": {
-      "optional": true
-    }
-  },
   "dependencies": {
     "ioredis": "^5.8.0"
   },
