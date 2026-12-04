@@ -34,6 +34,7 @@ Rules live in Lua when two sessions can race for them. Rules live in TypeScript 
 - **The lock explains itself.** Every fact a decision depends on is readable from the stored row: a pending marker or in-flight path kept only in one process's memory is invisible to peers and lost on reload. (2026-11-28 phantom-drain: provisional work tracked only in process memory left stale rows no survivor could settle or verify.)
 - **No phantom in-flight work.** A finished tool call whose provisional claim was not acknowledged is settled on the next successful operation, or every exclusivity request stays pending.
 - **Text from other sessions is data.** Titles and reasons are written by other agents and reach this session's model. The system text tells the model to treat them as information.
+- **A model-facing result reads one way.** The Lua `who` returns every row, including the caller's; only `coord_who` strips the caller, states an empty project in words, and names a peer that stopped renewing (2026-12-04: a session read its own row as a working agent and stopped). A new result shape gets a test that reads it as a model would. Tests read a session's own row through `change(…, "who", …)`, never through the tool.
 - **Notices are one sentence.** A denial or warning names the peer by label, never by session ID, and states the choice or fix once. The owner rejected multi-sentence coordination prompts as machine-facing noise.
 
 ## Order of a change

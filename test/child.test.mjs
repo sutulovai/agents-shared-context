@@ -169,6 +169,7 @@ test("active peers get rate-limited status reminders without seeing peer text in
   const row = JSON.parse(await client.hget(project, "child"));
   row.reportedStatus.updatedAt -= 600001;
   await client.hset(project, "child", JSON.stringify(row));
+  await client.call("HPEXPIRE", project, "600000", "FIELDS", 1, "child");
   t.mock.method(Date, "now", () => row.reportedStatus.updatedAt + 1200002);
   assert.equal((await discover()).reportedStatus.stale, true);
   assert.match(await system("child"), reminder);
@@ -353,7 +354,7 @@ test("slash wait blocks on a claimless peer and reports progress", async (t) => 
 });
 
 test("coord_wait in a parallel session waits until the blocking claim is released", async (t) => {
-  const { tools, hooks, turn, feed, clock } = await fixture(t);
+  const { tools, hooks, turn, feed, clock, client, project } = await fixture(t);
   await turn("parent");
   await turn("child");
   await tools.get("coord_claim").execute({ paths: ["owned.txt"] }, { sessionID: "parent" });
@@ -374,9 +375,9 @@ test("coord_wait in a parallel session waits until the blocking claim is release
     feed.enqueue({ event: { type: "session.idle", data: { sessionID: "parent" } }, handled }),
   );
   assert.match((await waiting).content, /not a reservation; re-read and claim files before editing/);
-  const child = await tools.get("coord_who").execute({}, { sessionID: "child" });
+  const child = (await change(client, project, "who", { id: "x", token: "t", label: "x" })).sessions;
   assert.ok(
-    JSON.parse(child.content).some((s) => s.id === "child"),
+    child.some((s) => s.id === "child"),
     "Cancelling-free wait must not end membership",
   );
 });
@@ -500,7 +501,7 @@ test("cancelling slash wait preserves an active session's claims", async (t) => 
   await delay(100);
   ctl.abort();
   await assert.rejects(waiting, { name: "AbortError" });
-  const sessions = JSON.parse((await invoke(tools, "coord_who", "child")).content);
+  const sessions = (await change(client, project, "who", { id: "x", token: "t", label: "x" })).sessions;
   assert.ok(sessions.find((s) => s.id === "child")?.paths.some((p) => p.startsWith("file:mine.txt@")));
   clock.parent = { busy: 1, idle: 2 };
   await new Promise((handled) =>
@@ -514,7 +515,7 @@ test("cancelling slash wait preserves an active session's claims", async (t) => 
 });
 
 test("two established project waiters make progress without losing their claims", async (t) => {
-  const { tools, commands, turn, feed, clock } = await fixture(t);
+  const { tools, commands, turn, feed, clock, client, project } = await fixture(t);
   await turn("parent");
   await turn("child");
   await invoke(tools, "coord_claim", "parent", { paths: ["parent.txt"] });
@@ -542,7 +543,7 @@ test("two established project waiters make progress without losing their claims"
   assert.notEqual(winner, "timeout", "Established waiters must not deadlock each other");
   const completed = winner === "parent" ? first : second;
   assert.equal((await completed).content, "Available: no participant is blocking this project wait. Resume work.");
-  const records = JSON.parse((await invoke(tools, "coord_who", winner)).content);
+  const records = (await change(client, project, "who", { id: "x", token: "t", label: "x" })).sessions;
   assert.ok(records.find((p) => p.id === "parent").paths.some((p) => p.startsWith("file:parent.txt@")));
   assert.ok(records.find((p) => p.id === "child").paths.some((p) => p.startsWith("file:child.txt@")));
   clock[winner] = { busy: 1, idle: 2 };
@@ -581,7 +582,7 @@ test("wait progress changes only when its blocker changes", async (t) => {
 });
 
 test("cancelling coord_wait keeps an established parallel session and its claims", async (t) => {
-  const { tools, hooks, turn } = await fixture(t);
+  const { tools, hooks, turn, client, project } = await fixture(t);
   await turn("parent");
   await turn("child");
   await tools.get("coord_claim").execute({ paths: ["owned.txt"] }, { sessionID: "parent" });
@@ -591,7 +592,7 @@ test("cancelling coord_wait keeps an established parallel session and its claims
   await delay(100);
   ctl.abort();
   await assert.rejects(waiting, { name: "AbortError" });
-  const after = JSON.parse((await tools.get("coord_who").execute({}, { sessionID: "child" })).content);
+  const after = (await change(client, project, "who", { id: "x", token: "t", label: "x" })).sessions;
   assert.deepEqual(
     after.find((s) => s.id === "child")?.paths.map((p) => p.slice(0, p.lastIndexOf("@"))),
     ["file:mine.txt"],
@@ -1086,6 +1087,41 @@ test("repeated identical coord_who answers gain waiting guidance and a changed a
   assert.match(await who(), /will not change by itself/, "Guidance returns only after three identical answers");
 });
 
+test("coord_who lists other sessions only and says so when none is recorded", async (t) => {
+  const { tools, turn } = await fixture(t);
+  await turn("parent");
+  assert.equal(
+    (await invoke(tools, "coord_who", "parent")).content,
+    "No other session is active in this project.",
+  );
+  await turn("peer");
+  const listed = JSON.parse((await invoke(tools, "coord_who", "parent")).content);
+  assert.deepEqual(
+    listed.map((s) => s.id),
+    ["peer"],
+  );
+});
+
+test("coord_who marks a session that stopped renewing its lease", async (t) => {
+  const { tools, turn, client, project } = await fixture(t);
+  await turn("parent");
+  await turn("peer");
+  await client.call("HPEXPIRE", project, String(600000 * 0.5), "FIELDS", 1, "peer");
+  const content = (await invoke(tools, "coord_who", "parent")).content;
+  const [list, sentence] = content.split("\n");
+  assert.deepEqual(
+    JSON.parse(list).map((s) => s.id),
+    ["peer"],
+    "The list stays parseable ahead of the sentence",
+  );
+  assert.match(sentence, /peer.*may have been stopped.*stops counting in \d+s\./);
+  await client.call("HPERSIST", project, "FIELDS", 1, "peer");
+  assert.match(
+    (await invoke(tools, "coord_who", "parent")).content,
+    /\npeer has not renewed its lease, so its session may have been stopped; its row has no expiry\./,
+  );
+});
+
 test("a top-level newcomer joins an active project in parallel by default", async (t) => {
   const { tools, turn, directory } = await fixture(t);
   await turn("parent");
@@ -1363,6 +1399,18 @@ test("an oversized path is a validation error, not a raw failure or an outage", 
     /Invalid input: each coordinated path must be at most 4096 bytes\./,
   );
   assert.match((await invoke(tools, "coord_claim", "parent", { paths: ["fine.txt"] })).content, /Reserved/);
+});
+
+test("a join refusal says when the blocking session may have been stopped", async (t) => {
+  const { tools, turn, client, project } = await fixture(t, { join: "ask" });
+  await turn("parent");
+  await turn("peer");
+  await client.call("HPEXPIRE", project, "300000", "FIELDS", "1", "parent");
+  const blocked = await invoke(tools, "coord_claim", "peer", { paths: ["mine.txt"] });
+  assert.match(
+    blocked.content,
+    /^Another session is active: parent\. parent has not renewed its lease, so its session may have been stopped; it stops counting in \d+s\. Join it/,
+  );
 });
 
 test("waiting and occupied messages name the blocker and the remaining lease", async (t) => {

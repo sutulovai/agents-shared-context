@@ -8,7 +8,7 @@ Let independent OpenCode sessions discover active work and reserve shared files 
 
 ### Requirement: Project-scoped activity
 
-The plugin SHALL report active participating sessions, their short task labels, and their claimed files within the calling session's project, listing at most the first eight recorded paths per session plus the total count. Activity records SHALL expire. The plugin SHALL NOT store prompts, file contents, credentials, or owner tokens in user-visible reports.
+The plugin SHALL report active participating sessions, their short task labels, and their claimed files within the calling session's project, listing at most the first eight recorded paths per session plus the total count. Activity records SHALL expire. The plugin SHALL NOT store prompts, file contents, credentials, or owner tokens in user-visible reports. `coord_who` SHALL NOT list the calling session, SHALL state an empty project in words, and SHALL mark a session that stopped renewing.
 
 #### Scenario: Same directory name in different projects
 
@@ -19,6 +19,26 @@ The plugin SHALL report active participating sessions, their short task labels, 
 
 - **WHEN** a session's row records ten distinct paths and another session calls `coord_who`
 - **THEN** the report lists the first eight paths for that session and carries the total count of ten
+
+#### Scenario: The caller is not a peer
+
+- **WHEN** a session that holds no claim calls `coord_who` and one other session is recorded
+- **THEN** the list holds that other session and does not hold the caller
+
+#### Scenario: Nothing else is active
+
+- **WHEN** a session calls `coord_who` and no other session is recorded in the project
+- **THEN** the result is the sentence `No other session is active in this project.`
+
+#### Scenario: A stopped session is marked
+
+- **WHEN** a listed session's remaining lease is under eighty percent of the lease duration
+- **THEN** one sentence after the list names that session, says it may have been stopped, and states when it stops counting
+
+#### Scenario: A renewing session is not marked
+
+- **WHEN** every listed session's remaining lease is at least eighty percent of the lease duration
+- **THEN** the result is the list without a sentence about a stopped session
 
 ### Requirement: Atomic file claims
 
@@ -90,29 +110,36 @@ Every stored write of a session's row SHALL leave the row's per-field expiry in 
 - **THEN** the session's row still carries a positive field TTL
 
 ### Requirement: Joining an active project
+
 On the first coordinated operation of a top-level session, the plugin SHALL join the project in parallel by default. It SHALL prompt for Wait or Work in parallel only when the configuration sets `join` to `ask`. A pending or granted incumbent veto SHALL instead permit reading or waiting only. Idle session history SHALL NOT trigger admission. Delegated and unattended sessions SHALL respect the same veto without an additional human prompt.
 
 #### Scenario: Disjoint newcomer edits
+
 - **WHEN** a top-level session starts a coordinated operation while another session holds unrelated files and default admission is in effect
 - **THEN** the newcomer joins in parallel without a prompt and its operation proceeds
 
 #### Scenario: Overlapping newcomer edit
+
 - **WHEN** the newcomer's coordinated operation includes a file held by another session
 - **THEN** the whole operation is denied with the resource and owning session, exactly as for a session that joined earlier
 
 #### Scenario: Ask mode restored
+
 - **WHEN** the configuration sets `join` to `ask`
 - **THEN** the newcomer of an active project is offered Wait or Work in parallel before its first coordinated operation
 
 #### Scenario: Wait without blocking the other session
+
 - **WHEN** a newcomer chooses Wait
 - **THEN** it holds no claims, can cancel, and rechecks admission before proceeding
 
 #### Scenario: Simultaneous arrival
+
 - **WHEN** two top-level sessions join an empty project concurrently with healthy Redis and default admission settings
 - **THEN** at most one begins without seeing another participant
 
 #### Scenario: Parallel work
+
 - **WHEN** the user chooses Work in parallel and no veto is in effect
 - **THEN** disjoint edits may proceed and ordinary file and build reservations still apply
 
@@ -301,6 +328,11 @@ A conflict or read-only refusal SHALL name the owning session by its title and b
 
 - **WHEN** a session's row is owned by another plugin instance and the reply carries the remaining field TTL
 - **THEN** the refusal states the remaining lease time
+
+#### Scenario: Waiting refusal marks a stopped blocker
+
+- **WHEN** the session that blocks admission has a remaining lease under eighty percent of the lease duration
+- **THEN** the `waiting` refusal adds, after the blocker's name, the same stopped-session sentence `coord_who` gives
 
 ### Requirement: Duplicate veto identity
 
