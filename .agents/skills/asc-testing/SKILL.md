@@ -54,12 +54,14 @@ What `fixture(t, options)` gives a test, and what tripped tests that ignored it:
 
 - `options` reach the plugin: `fixture(t, { leaseSeconds: 10 })` makes the heartbeat run every second.
 - The plugin talks to Redis through a proxy inside the test. `setOnline(false)` imitates an outage; the plugin refuses new connections for two seconds after a failure, so wait about 2.3 seconds before expecting a recovery.
-- `directory`, `client` and `project` let a test read or delete Redis state directly. `del(project)` imitates a lease that expired while the laptop slept.
+- `directory`, `client` and `project` let a test read or delete Redis state directly. `del(project)` imitates a lease that expired while the laptop slept. A raw `HSET` of a field the plugin keeps under an expiry clears that expiry, and the row then reads as stopped renewing. Re-apply `HPEXPIRE` after such a write.
 - `cleanup()` unloads the plugin once. A test that calls it must still get the unload from the hook; the hook reuses the same promise.
 - A second top-level session is admitted in parallel by default and does not wait for admission. Pass `join: "ask"` in the fixture options to reproduce the wait prompt; the session ID `child` is admitted in parallel even then.
 - `invoke(tools, name, sessionId, input, signal)` calls a tool. Define helpers before the first `test()` call: a `const` at the end of the file is still uninitialized when tests run, and every test that uses it fails with `ReferenceError`.
 
 Resource keys look like `file:src/a.ts@1a2b3c4d`: the suffix identifies the working tree. A test that compares keys strips the suffix; a test that only needs the path uses `startsWith`. Session IDs are not hexadecimal; match them with `[A-Za-z0-9]{6}`.
+
+- A session's title defaults to its session ID. A test that asserts a title can pass because the ID contains the asserted word: three tests matched `/parent/` on the ID alone. Pass the `titles` option, as in `{ titles: { parent: "Reworking auth" } }`, so the assertion can fail.
 
 ## The acceptance harness
 

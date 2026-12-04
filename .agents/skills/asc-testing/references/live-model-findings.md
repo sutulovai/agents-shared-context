@@ -54,3 +54,8 @@ Assertion kept for the build: it ran at least once and the neighbour was refused
 - `blocking-claim`: the peer called `coord_claim` with `wait: true` on the first try, made zero `coord_who` polls, and wrote `shared.txt` with `edit` once the reservation landed. The owner's 40 edits ran without a refusal; the peer's write came after the owner's last one.
 - Scenario design: a live owner that must hold a file for its whole turn needs an explicit `coord_claim` first. The claim an edit takes is provisional and ends with the tool call, so a peer's blocking claim succeeded between the owner's edit steps in the first design and the owner then met a `Conflict`.
 - Assertion design: `toolCalls()` drops the event `timestamp`; ordering assertions must compare on the raw `tool_use` events. Two runs failed on these two mistakes before the scenario passed on the third.
+
+## Guidance transfer for the fixture bullets (`zai-coding-plan/glm-5.4`, 2026-12-04)
+
+- Fixture bullets in the skill: a fresh session in a copy of the repository, told only to add a test for the wait-progress title and a test that rewrites a stored row, loaded `asc-testing`, used `titles` with a holder ID unlike its title, re-applied the field expiry after the rewrite, and both tests passed. `src/` stayed unchanged. No baseline run with the previous skill text.
+- `tasks.md` rule in `AGENTS.md`: a fresh session in a toy repository with one passing task and one whose test fails ticked only the box whose check had passed and left the other open. The prompt forbade the second task, so this run shows correct behaviour but cannot catch every form of ticking ahead.
