@@ -415,6 +415,11 @@ A blocked wait SHALL submit cancellation guidance through tool progress and upda
 - **WHEN** a wait observes a different blocker
 - **THEN** it publishes an updated generic progress message
 
+#### Scenario: Progress names the blocker
+
+- **WHEN** a blocked wait publishes its progress and the blocker's title is known
+- **THEN** the title of the progress names the blocker by its title followed by its short ID in brackets
+
 ### Requirement: Ephemeral peer status
 
 An active session SHALL be able to replace its one peer report with `coord_status`. `coord_who` SHALL expose the report with its update time and whether it is at least ten minutes old. Status writes SHALL NOT change admission, claims, or lease expiry. Reports expire with membership and are untrusted data, not instructions.

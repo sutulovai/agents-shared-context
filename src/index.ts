@@ -48,7 +48,7 @@ const allowTools = (tools: Record<string, unknown>, allowed: readonly string[]) 
 type BlockStep =
   | { done: string }
   | { stop: true }
-  | { retry: { blocked?: string; blocker: string; readOnly?: boolean } };
+  | { retry: { blocked?: string; blocker: string; label?: string; readOnly?: boolean } };
 
 export const blockOn = async (
   m: Member,
@@ -78,10 +78,11 @@ export const blockOn = async (
         if (next.retry.blocked !== undefined) blocked = next.retry.blocked;
         if (next.retry.blocker !== lastBlocker) {
           lastBlocker = next.retry.blocker;
+          const shortId = next.retry.blocker.slice(-6);
           await context.progress?.({
-            title: `Waiting for session ${next.retry.blocker.slice(-6)}${
-              next.retry.readOnly ? " (read-only)" : ""
-            }. Stop the tool to cancel.`,
+            title: `Waiting for session ${
+              next.retry.label ? `${next.retry.label} (${shortId})` : shortId
+            }${next.retry.readOnly ? " (read-only)" : ""}. Stop the tool to cancel.`,
           });
         }
       } catch (error) {
@@ -791,6 +792,7 @@ export default {
                     retry: {
                       blocked: describe(r, m),
                       blocker: r.owner ?? r.sessions[0]?.id ?? r.status,
+                      label: r.label ?? r.sessions.find((s) => s.id === r.owner)?.label,
                       readOnly: r.status === "read-only",
                     },
                   };
@@ -858,6 +860,7 @@ export default {
                     retry: {
                       blocked: describe(probe, m),
                       blocker: probe.owner ?? probe.status,
+                      label: probe.label,
                       readOnly: probe.status === "read-only",
                     },
                   };
@@ -866,6 +869,7 @@ export default {
                 return {
                   retry: {
                     blocker: r.owner ?? r.sessions[0]?.id ?? r.status,
+                    label: r.label ?? r.sessions[0]?.label,
                     readOnly: r.status === "read-only",
                   },
                 };

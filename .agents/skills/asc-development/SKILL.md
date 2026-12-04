@@ -44,7 +44,7 @@ Rules live in Lua when two sessions can race for them. Rules live in TypeScript 
 3. For wiring: extend the `fixture(t)` fake context in `test/child.test.mjs` only with methods the plugin really calls.
 4. Run `npm test`, the acceptance suite, and the managed suite when `src/connection.ts` changed. Add or extend a live scenario when the change concerns what a model will see or decide.
 5. Update the README sentence the change made untrue. Then review the change (next section).
-6. `openspec archive <name> --yes`, then `openspec validate --all --strict`. List the new archive directory: it must contain `.openspec.yaml` and `README.md`. A requirement text over 500 characters fails strict validation; state one behaviour per requirement and put details in scenarios.
+6. `openspec archive <name> --yes`, then `openspec validate --all --strict`. List the new archive directory: it must contain `.openspec.yaml` and `tasks.md`. Shorten a requirement before archiving when the delta added text to it: strict validation fails above 500 characters, and editing the archived copy afterwards is not possible. A requirement text over 500 characters fails strict validation; state one behaviour per requirement and put details in scenarios.
    A `MODIFIED` block replaces the whole requirement: copy every existing scenario into it and add the new ones, or the archive stops with "scenario(s) not present in the modified block". A new requirement header placed above existing scenarios takes those scenarios with it; check which requirement each scenario sits under after an edit.
 
 ## Review before a commit

@@ -69,7 +69,7 @@ async function fixture(t, options = {}, existingDirectory) {
       hook,
       get: async ({ sessionID }) => ({
         id: sessionID,
-        title: sessionID,
+        title: options.titles?.[sessionID] ?? sessionID,
         location: { directory },
         time: clock[sessionID] ?? { busy: Date.now() },
         ...(sessionID === "child" ? { parentID: "parent" } : {}),
@@ -1287,6 +1287,26 @@ test("blockOn gives up after maxMs and returns the cancellation result", { timeo
   const steps = [];
   assert.equal(await run(30, steps), "cancelled:held by parent");
   assert.deepEqual(steps, [1]);
+});
+
+test("wait progress names the blocker by its title and its short ID", async (t) => {
+  const { tools, turn } = await fixture(t, { titles: { parent: "Reworking auth" } });
+  await turn("parent");
+  await turn("child");
+  await invoke(tools, "coord_claim", "parent", { paths: ["held.txt"] });
+  const ctl = new AbortController();
+  t.after(() => ctl.abort());
+  const progress = [];
+  const pending = tools
+    .get("coord_claim")
+    .execute(
+      { paths: ["held.txt"], wait: true },
+      { sessionID: "child", signal: ctl.signal, progress: async (update) => progress.push(update) },
+    );
+  for (let i = 0; i < 100 && !progress.length; i++) await delay(10);
+  ctl.abort();
+  await pending.catch(() => {});
+  assert.match(progress[0].title, /^Waiting for session Reworking auth \(parent\)/);
 });
 
 test("a waiting claim reports a veto through progress and reserves nothing until it ends", async (t) => {
