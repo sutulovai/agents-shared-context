@@ -109,7 +109,7 @@ Decide from the evidence whether the plugin, the harness, the prompt, or the mod
 
 ## Live-model scenarios
 
-`test/live.mjs` needs `ASC_LIVE_MODEL`, `ASC_SCENARIO` (`gate`, `conflict`, `stable-build`, `blocking-claim`) and `REDIS_URL`. It creates a throwaway Git project, starts archived sessions through the user's real OpenCode service, and deletes them afterwards. Starting sessions correctly is its own topic: read skill `opencode-live-sessions` first. The model-facing behaviours it caught are listed in [references/live-model-findings.md](references/live-model-findings.md).
+`test/live.mjs` needs `ASC_LIVE_MODEL`, `ASC_SCENARIO` (`gate`, `conflict`, `stable-build`, `blocking-claim`, `empty-project`) and `REDIS_URL`. It creates a throwaway Git project, starts archived sessions through the user's real OpenCode service, and deletes them afterwards. Starting sessions correctly is its own topic: read skill `opencode-live-sessions` first. The model-facing behaviours it caught are listed in [references/live-model-findings.md](references/live-model-findings.md).
 
 Ask the user which model to use before the first run. A small model can skip a step and report it as done; rerun a suspicious failure on a stronger model before calling it a plugin defect.
 

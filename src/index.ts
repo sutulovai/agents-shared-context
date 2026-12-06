@@ -701,12 +701,11 @@ export default {
                 : content;
             if (m.whoStreak?.last === signature) m.whoStreak.count += 1;
             else m.whoStreak = { last: signature, count: 1 };
-            const answer = content + note;
             return {
               content:
-                m.whoStreak.count >= 3
-                  ? `${answer} This answer will not change by itself: call coord_claim with wait: true to block until held paths free up, call coord_wait to wait for the project, or ask the user to enter /coord-wait or /coord-parallel.`
-                  : answer,
+                r.status === "ok" && others.length > 0 && m.whoStreak.count >= 3
+                  ? `Unchanged since the previous coord_who call.${note} This answer will not change by itself: call coord_claim with wait: true to block until held paths free up, call coord_wait to wait for the project, or ask the user to enter /coord-wait or /coord-parallel.`
+                  : content + note,
             };
           } catch {
             return { content: outage };

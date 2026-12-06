@@ -35,6 +35,11 @@ The plugin SHALL report active participating sessions, their short task labels, 
 - **WHEN** a listed session's remaining lease is under eighty percent of the lease duration
 - **THEN** one sentence after the list names that session, says it may have been stopped, and states when it stops counting
 
+#### Scenario: An empty project gains no guidance
+
+- **WHEN** a session calls `coord_who` more than three times and no other session is recorded in the project
+- **THEN** every result is the empty-project sentence alone, with no waiting guidance
+
 #### Scenario: A renewing session is not marked
 
 - **WHEN** every listed session's remaining lease is at least eighty percent of the lease duration
@@ -446,12 +451,12 @@ During model context preparation, an active session with another active peer and
 
 ### Requirement: Repeated report guidance
 
-When `coord_who` has returned the same answer for three consecutive calls within one membership, each later such result SHALL append one sentence stating that the project state is not changing by itself and naming the escapes: an explicit `coord_claim` with `wait: true` to reserve held paths once they free up, `coord_wait` for the whole project, or the `/coord-wait` and `/coord-parallel` commands. The guidance SHALL NOT change admission, claims, leases, or tool availability.
+When `coord_who` has returned the same sessions, claims and reports for three consecutive calls within one membership, each later such result SHALL be one short line saying the answer is unchanged since the previous call, followed by one sentence saying the project state will not change by itself and naming the escapes: `coord_claim` with `wait: true`, `coord_wait`, or the `/coord-wait` and `/coord-parallel` commands. The guidance SHALL NOT change admission, claims, leases or tool availability.
 
 #### Scenario: Identical reports in a row
 
-- **WHEN** a session receives the same `coord_who` answer three times in a row
-- **THEN** the third and every later identical answer carries the waiting guidance
+- **WHEN** a session receives the same `coord_who` answer three times in a row and another session is listed
+- **THEN** the third and every later identical answer is the unchanged line followed by the waiting guidance
 
 #### Scenario: Ticking lease countdown
 

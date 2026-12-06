@@ -1052,11 +1052,16 @@ test("the experimental.idle hook releases the session's membership", async (t) =
 test("repeated identical coord_who answers gain waiting guidance and a changed answer resets it", async (t) => {
   const { tools, turn, feed, clock } = await fixture(t);
   const who = async () => (await invoke(tools, "coord_who", "parent")).content;
-  assert.doesNotMatch(await who(), /will not change by itself/);
-  assert.doesNotMatch(await who(), /will not change by itself/);
-  assert.match(await who(), /call coord_claim with wait: true/);
-  assert.match(await who(), /will not change by itself/, "A later identical answer keeps the guidance");
+  for (let i = 0; i < 5; i++)
+    assert.equal(await who(), "No other session is active in this project.", "An empty project gains no guidance");
   await turn("peer");
+  assert.doesNotMatch(await who(), /will not change by itself/);
+  assert.doesNotMatch(await who(), /will not change by itself/);
+  assert.match(
+    await who(),
+    /^Unchanged since the previous coord_who call\. This answer will not change by itself: call coord_claim with wait: true/,
+    "The third identical answer is the unchanged line with the guidance",
+  );
   await invoke(tools, "coord_claim", "peer", { paths: ["other.txt"] });
   const tick = () => new Promise((resolve) => setTimeout(resolve, 5));
   assert.doesNotMatch(await who(), /will not change by itself/, "A changed answer resets the streak");
@@ -1069,8 +1074,8 @@ test("repeated identical coord_who answers gain waiting guidance and a changed a
   await tick();
   assert.match(
     await who(),
-    /will not change by itself/,
-    "Identical participants behind a ticking lease countdown reach the guidance",
+    /^Unchanged since the previous coord_who call\./,
+    "Identical participants behind a ticking lease countdown reach the unchanged line",
   );
   assert.doesNotMatch(
     (await invoke(tools, "coord_who", "peer")).content,
@@ -1084,7 +1089,27 @@ test("repeated identical coord_who answers gain waiting guidance and a changed a
   );
   assert.doesNotMatch(await who(), /will not change by itself/);
   assert.doesNotMatch(await who(), /will not change by itself/);
-  assert.match(await who(), /will not change by itself/, "Guidance returns only after three identical answers");
+  assert.equal(
+    await who(),
+    "No other session is active in this project.",
+    "An emptied project gains no guidance again",
+  );
+});
+
+test("coord_who returns the whole list again once a peer's claim changes", async (t) => {
+  const { tools, turn } = await fixture(t);
+  await turn("parent");
+  await turn("peer");
+  const who = async () => (await invoke(tools, "coord_who", "parent")).content;
+  await who();
+  await who();
+  await who();
+  await invoke(tools, "coord_claim", "peer", { paths: ["other.txt"] });
+  const listed = JSON.parse(await who()).map((s) => s.paths);
+  assert.deepEqual(
+    listed.map((paths) => paths.map((p) => p.split("@")[0].replace(/^file:/, ""))),
+    [["other.txt"]],
+  );
 });
 
 test("coord_who lists other sessions only and says so when none is recorded", async (t) => {

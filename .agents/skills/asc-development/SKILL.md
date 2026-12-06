@@ -87,6 +87,7 @@ Plugin:
 - Found by an independent reviewer, each with a test now: a stale in-memory veto blocked its own owner after a lease loss; two linked worktrees conflicted on same-named files; a claim on a directory reserved nothing; a session without a Redis record was told "another session is active" when it asked for exclusivity; a once-per-session notice was spent on a failed command; `coord_who` printed `[]` for a session that had left.
 - A model that distrusts a quiet command reruns it. The tool result of a finished stable build states that source protection ended, so a rerun asks for it again.
 - The unused `drop` operation was removed from the Lua script and the `Operation` union together. An operation with no caller in `src/index.ts` is dead code.
+- `coord_who` guidance fired on an empty project and outlived the turn that earned it (2026-12-05). The repeat counter resets only when the answer changes, so after three bare calls every later empty answer told the model to claim or wait for nothing, and a live session polled about 37 times. Guidance now needs a listed peer, and the third identical answer is one unchanged line that keeps the pending-lock sentence.
 
 Working in the repository as an agent:
 

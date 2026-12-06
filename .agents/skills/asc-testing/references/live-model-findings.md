@@ -55,6 +55,11 @@ Assertion kept for the build: it ran at least once and the neighbour was refused
 - Scenario design: a live owner that must hold a file for its whole turn needs an explicit `coord_claim` first. The claim an edit takes is provisional and ends with the tool call, so a peer's blocking claim succeeded between the owner's edit steps in the first design and the owner then met a `Conflict`.
 - Assertion design: `toolCalls()` drops the event `timestamp`; ordering assertions must compare on the raw `tool_use` events. Two runs failed on these two mistakes before the scenario passed on the third.
 
+## Empty-project poll loop (`glm-5.4`, another project, 2026-12-05)
+
+- Reported by the session itself and then reproduced in the `empty-project` scenario. The session called the bare `coord_who` about 37 times in six episodes while the project was empty. Each answer ended with the guidance sentence naming `coord_claim`, `coord_wait` and two commands, and the session answered that sentence by calling again. One-word user messages ("go", "do", "so?") restarted the loop after it had promised to stop. The loop ended only when a turn closed with no tool call. Lesson: an imperative in a tool result is followed even when it has no object, and a promise in the session's own text does not bind its next turn.
+- `empty-project` after the fix (`zai-coding-plan/glm-5.3-flash`, two runs, 2026-12-06): a session told to wait for a session that never joins made 2 and 7 `coord_who` calls in 120 seconds. Every answer was the empty-project sentence alone. The count is recorded, not asserted: a waiting model still polls on its own, but nothing in the answer now tells it to claim or wait.
+
 ## Guidance transfer for the fixture bullets (`zai-coding-plan/glm-5.4`, 2026-12-04)
 
 - Fixture bullets in the skill: a fresh session in a copy of the repository, told only to add a test for the wait-progress title and a test that rewrites a stored row, loaded `asc-testing`, used `titles` with a holder ID unlike its title, re-applied the field expiry after the rewrite, and both tests passed. `src/` stayed unchanged. No baseline run with the previous skill text.

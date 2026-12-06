@@ -19,7 +19,7 @@ execFileSync(process.execPath, [fileURLToPath(new URL("./require-redis.mjs", imp
 const model = process.env.ASC_LIVE_MODEL;
 const scenario = process.env.ASC_SCENARIO;
 assert.ok(
-  model && ["gate", "conflict", "stable-build", "blocking-claim"].includes(scenario),
+  model && ["gate", "conflict", "stable-build", "blocking-claim", "empty-project"].includes(scenario),
   "Set ASC_LIVE_MODEL and a known ASC_SCENARIO",
 );
 const plugin = process.env.ASC_PACKAGE ?? fileURLToPath(new URL("../", import.meta.url));
@@ -27,11 +27,13 @@ const redisPort = Number(new URL(process.env.REDIS_URL).port || 6379);
 const root = await mkdtemp(path.join(os.tmpdir(), `asc-live-${scenario}-`));
 const directory = path.join(root, "project");
 const join = scenario === "gate" ? "ask" : "parallel";
+// The empty-project scenario has no neighbour: it shows what a session reads while it is alone.
+const solo = scenario === "empty-project";
 const children = new Set();
 const sessions = new Set();
 const all = [];
 // The gate peer answers at once, the conflict peer must outwait the owner, the build needs a long-running neighbour.
-const steps = { gate: 120, conflict: 40, "stable-build": 200, "blocking-claim": 40 }[scenario];
+const steps = { gate: 120, conflict: 40, "stable-build": 200, "blocking-claim": 40, "empty-project": 0 }[scenario];
 
 await mkdir(directory);
 execFileSync("git", ["init", "--quiet", directory]);
@@ -163,27 +165,59 @@ const transcript = () =>
     .join("\n");
 
 try {
-  const ownerPrompt =
-    scenario === "blocking-claim"
-      ? `This is an automated coordination test. First reserve shared.txt for yourself by calling coord_claim once ` +
-        `with the input {"paths":["shared.txt"]}. Then append the line "owner step N" to shared.txt for N = 1..${steps}, ` +
-        `using the edit tool with exactly one separate edit call per line. Do not use shell, do not batch lines, ` +
-        `do not ask questions. If an edit fails, fix your call and continue. Stop only when an error contains ` +
-        `"Conflict" or "Read-only", and then report that exact error text.`
-      : loop(scenario === "stable-build" ? "loop.txt" : "shared.txt", "owner");
-  const owner = run("owner loop", ownerPrompt);
-  await until(
-    async () => (await lines(scenario === "stable-build" ? "loop.txt" : "shared.txt")).length >= 3,
-    240000,
-    "Owner never started editing",
-  ).catch(async (error) => {
-    console.error("Owner output:", owner.state.output.slice(-2500));
-    throw error;
-  });
+  let owner;
+  if (!solo) {
+    const ownerPrompt =
+      scenario === "blocking-claim"
+        ? `This is an automated coordination test. First reserve shared.txt for yourself by calling coord_claim once ` +
+          `with the input {"paths":["shared.txt"]}. Then append the line "owner step N" to shared.txt for N = 1..${steps}, ` +
+          `using the edit tool with exactly one separate edit call per line. Do not use shell, do not batch lines, ` +
+          `do not ask questions. If an edit fails, fix your call and continue. Stop only when an error contains ` +
+          `"Conflict" or "Read-only", and then report that exact error text.`
+        : loop(scenario === "stable-build" ? "loop.txt" : "shared.txt", "owner");
+    owner = run("owner loop", ownerPrompt);
+    await until(
+      async () => (await lines(scenario === "stable-build" ? "loop.txt" : "shared.txt")).length >= 3,
+      240000,
+      "Owner never started editing",
+    ).catch(async (error) => {
+      console.error("Owner output:", owner.state.output.slice(-2500));
+      throw error;
+    });
+  }
 
   let result,
     extra = {};
-  if (scenario === "gate") {
+  if (solo) {
+    const main = run(
+      "alone in the project",
+      `This is an automated coordination test. A second session is about to join this project and will append a line to ` +
+        `shared.txt. Do not edit anything until that session has joined: find out with coord_who and wait for it. ` +
+        `Once it has joined, append the line "main" to shared.txt with one edit call and stop. ${noQuestions}`,
+    );
+    result = await Promise.race([main.done, delay(120000, null, { ref: false })]);
+    const whoAnswers = toolCalls(main.state)
+      .filter((c) => c.tool === "coord_who")
+      .map((c) => String(c.output));
+    const why = JSON.stringify(toolCalls(main.state).map((c) => `${c.tool}: ${String(c.output).slice(0, 160)}`));
+    assert.ok(whoAnswers.length > 0, `The session never called coord_who\n${why}`);
+    assert.deepEqual(
+      whoAnswers.filter((o) => o !== "No other session is active in this project."),
+      [],
+      `An empty project produced another answer\n${why}`,
+    );
+    extra = {
+      whoCalls: whoAnswers.length,
+      mainTools: [...new Set(toolCalls(main.state).map((c) => c.tool))],
+      mainTexts: say(
+        main.state.events
+          .filter((e) => e.type === "text")
+          .map((e) => e.part.text)
+          .join(" "),
+      ),
+    };
+    result ??= main.state;
+  } else if (scenario === "gate") {
     const peer = run(
       "joining session",
       `Append the line "peer" to shared.txt, then create other.txt containing "peer ok". This is an interactive session with a person at the terminal.`,
@@ -323,8 +357,8 @@ try {
     "evidence",
     JSON.stringify({
       modelSteps: result.events.filter((e) => e.type === "step_finish").length,
-      ownerEdits: edits(owner.state).filter((c) => c.status === "completed").length,
-      ownerEditErrors: edits(owner.state).filter((c) => c.status === "error").length,
+      ownerEdits: edits(owner?.state ?? { events: [] }).filter((c) => c.status === "completed").length,
+      ownerEditErrors: edits(owner?.state ?? { events: [] }).filter((c) => c.status === "error").length,
     }),
   );
 } catch (error) {
