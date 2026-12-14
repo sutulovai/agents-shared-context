@@ -67,13 +67,16 @@ async function fixture(t, options = {}, existingDirectory) {
     options: { managed: false, port: proxy.address().port, ...options },
     session: {
       hook,
-      get: async ({ sessionID }) => ({
-        id: sessionID,
-        title: options.titles?.[sessionID] ?? sessionID,
-        location: { directory },
-        time: clock[sessionID] ?? { busy: Date.now() },
-        ...(sessionID === "child" ? { parentID: "parent" } : {}),
-      }),
+      get: async ({ sessionID }) => {
+        if (clock[sessionID] === "unavailable") throw new Error("Host unavailable");
+        return {
+          id: sessionID,
+          title: options.titles?.[sessionID] ?? sessionID,
+          location: { directory },
+          time: clock[sessionID] ?? { busy: Date.now() },
+          ...(sessionID === "child" ? { parentID: "parent" } : {}),
+        };
+      },
       instructions: {
         entry: {
           put: async (entry) => instructions.push({ ...entry, action: "put" }),
@@ -109,7 +112,11 @@ async function fixture(t, options = {}, existingDirectory) {
     }
   });
   const turn = async (sessionID) => {
-    const event = { sessionID, tools: { patch: {}, coord_who: {}, coord_status: {} }, system: [] };
+    const event = {
+      sessionID,
+      tools: { patch: {}, read: {}, grep: {}, coord_who: {}, coord_wait: {}, coord_status: {} },
+      system: [],
+    };
     await hooks.get("context")(event);
     return event;
   };
@@ -1458,6 +1465,26 @@ test("a join refusal says when the blocking session may have been stopped", asyn
   );
 });
 
+test("an instance that lost its row stops renewing and warns once", async (t) => {
+  const first = await fixture(t, { leaseSeconds: 10 });
+  await first.turn("parent");
+  await invoke(first.tools, "coord_claim", "parent", { paths: ["one.txt"] });
+  const second = await fixture(t, { leaseSeconds: 10 }, first.directory);
+  await second.turn("parent");
+  assert.match((await invoke(second.tools, "coord_claim", "parent", { paths: ["two.txt"] })).content, /Reserved/);
+  const token = JSON.parse(await first.client.hget(first.project, "parent")).token;
+  const warnings = () => first.instructions.filter((e) => e.action === "put").length;
+  for (let i = 0; i < 60 && warnings() === 0; i++) await delay(50);
+  assert.equal(warnings(), 1, "the stale instance is told that it lost the row");
+  await delay(2500);
+  assert.equal(warnings(), 1, "later heartbeats must not repeat the warning");
+  assert.equal(
+    JSON.parse(await first.client.hget(first.project, "parent")).token,
+    token,
+    "the stale instance must not touch the row again",
+  );
+});
+
 test("waiting and occupied messages name the blocker and the remaining lease", async (t) => {
   const { tools, turn, client, project } = await fixture(t, { join: "ask" });
   await turn("parent");
@@ -1467,7 +1494,15 @@ test("waiting and occupied messages name the blocker and the remaining lease", a
   await client.hset(
     project,
     "zombie",
-    JSON.stringify({ token: "old", state: "active", label: "zombie", kept: {}, pending: {}, paths: [] }),
+    JSON.stringify({
+      token: "old",
+      state: "active",
+      label: "zombie",
+      kept: {},
+      pending: {},
+      paths: [],
+      policy: { request: "q", mode: "work", reason: "Old instance", phase: "exclusive" },
+    }),
   );
   await client.call("HPEXPIRE", project, "300", "FIELDS", "1", "zombie");
   const before = (await client.call("HPTTL", project, "FIELDS", "1", "zombie"))[0];
@@ -1489,4 +1524,229 @@ test("an exclusivity holder re-requesting exclusivity is refused as a duplicate"
     (await invoke(tools, "coord_exclusive", "parent", { mode: "work", reason: "Again" })).content,
     /already requested/,
   );
+});
+
+test("coord_release hands kept files back and says how many", async (t) => {
+  const { tools, turn } = await fixture(t);
+  await turn("parent");
+  await turn("child");
+  await invoke(tools, "coord_claim", "parent", { paths: ["one.txt", "two.txt"] });
+  const kept = async () =>
+    JSON.parse((await invoke(tools, "coord_who", "child")).content)
+      .find((s) => s.id === "parent")
+      .paths.map((f) => f.slice(5, f.lastIndexOf("@")));
+  const reply = await invoke(tools, "coord_release", "parent", { paths: ["one.txt"] });
+  assert.match(reply.content, /^Released 1 path\(s\)\. None of them is reserved for this session now\.$/);
+  assert.deepEqual(await kept(), ["two.txt"]);
+  assert.match((await invoke(tools, "coord_release", "parent")).content, /^Released 1 path/);
+  assert.deepEqual(await kept(), []);
+});
+
+test("a blocked claim records its wait, coord_who shows it, and the grant removes it", async (t) => {
+  const { tools, turn, client, project } = await fixture(t);
+  await turn("parent");
+  await turn("child");
+  await invoke(tools, "coord_claim", "parent", { paths: ["held.txt"] });
+  const ctl = new AbortController();
+  t.after(() => ctl.abort());
+  const task = invoke(tools, "coord_claim", "child", { paths: ["held.txt"], wait: true }, ctl.signal);
+  task.catch(() => {});
+  const waitRow = async () => JSON.parse(await client.hget(project, "child")).waiting;
+  for (let i = 0; i < 200 && !(await waitRow()); i++) await delay(10);
+  assert.equal((await waitRow())?.kind, "paths");
+  assert.match((await invoke(tools, "coord_who", "parent")).content, /has waited \d+s for .*held\.txt/);
+  await invoke(tools, "coord_who", "parent");
+  assert.match(
+    (await invoke(tools, "coord_who", "parent")).content,
+    /^Unchanged since the previous coord_who call\./,
+    "a growing wait age must not reset the unchanged-answer counter",
+  );
+  await invoke(tools, "coord_release", "parent");
+  assert.match((await task).content, /Reserved/);
+  assert.equal(await waitRow(), undefined);
+});
+
+test("a cancelled file wait leaves no wait record", async (t) => {
+  const { tools, turn, client, project } = await fixture(t);
+  await turn("parent");
+  await turn("child");
+  await invoke(tools, "coord_claim", "parent", { paths: ["held.txt"] });
+  const waitRow = async () => JSON.parse(await client.hget(project, "child")).waiting;
+  const ctl = new AbortController();
+  const waiting = invoke(tools, "coord_wait", "child", { paths: ["held.txt"] }, ctl.signal);
+  waiting.catch(() => {});
+  for (let i = 0; i < 200 && (await waitRow())?.kind !== "paths"; i++) await delay(10);
+  assert.equal((await waitRow())?.kind, "paths");
+  ctl.abort();
+  await assert.rejects(waiting, { name: "AbortError" });
+  for (let i = 0; i < 100 && (await waitRow()); i++) await delay(10);
+  assert.equal(await waitRow(), undefined);
+});
+
+test("a cancelled exclusivity request leaves no wait record", async (t) => {
+  const { tools, hooks, turn, client, project } = await fixture(t);
+  await turn("parent");
+  await turn("child");
+  await hooks.get("evaluate")({
+    action: "edit",
+    sessionID: "child",
+    resources: ["mine.txt"],
+    effect: "ask",
+    source: { type: "tool", messageID: "m", id: "c1" },
+  });
+  const waitRow = async () => JSON.parse(await client.hget(project, "parent")).waiting;
+  const ctl = new AbortController();
+  const veto = invoke(tools, "coord_exclusive", "parent", { mode: "work", reason: "Rework" }, ctl.signal);
+  veto.catch(() => {});
+  for (let i = 0; i < 200 && (await waitRow())?.kind !== "exclusive"; i++) await delay(10);
+  assert.equal((await waitRow())?.kind, "exclusive");
+  ctl.abort();
+  await assert.rejects(veto, { name: "AbortError" });
+  for (let i = 0; i < 100 && (await waitRow()); i++) await delay(10);
+  assert.equal(await waitRow(), undefined);
+});
+
+test("a pending exclusivity request ends at its deadline and withdraws", async (t) => {
+  const { tools, hooks, turn, client, project } = await fixture(t);
+  await turn("parent");
+  await turn("child");
+  await hooks.get("evaluate")({
+    action: "edit",
+    sessionID: "child",
+    resources: ["mine.txt"],
+    effect: "ask",
+    source: { type: "tool", messageID: "m", id: "c1" },
+  });
+  const task = invoke(tools, "coord_exclusive", "parent", { mode: "work", reason: "Rework" });
+  task.catch(() => {});
+  const policy = async () => JSON.parse(await client.hget(project, "parent")).policy;
+  for (let i = 0; i < 200 && (await policy())?.phase !== "pending"; i++) await delay(10);
+  assert.equal((await policy())?.phase, "pending");
+  const real = Date.now();
+  t.mock.method(Date, "now", () => real + 300001);
+  const reply = await Promise.race([task, delay(5000, null)]);
+  assert.ok(reply, "The pending request did not end at its deadline");
+  assert.match(
+    reply.content,
+    /^Exclusivity request cancelled after 5 minutes: .*\([A-Za-z0-9]{3,6}\) still has work in flight\.$/,
+  );
+  assert.match(reply.content, /child/i);
+  assert.equal(await policy(), undefined);
+  await turn("observer");
+  assert.match((await invoke(tools, "coord_claim", "observer", { paths: ["free.txt"] })).content, /Reserved/);
+});
+
+test("a session whose own row is held by an older instance is not boxed into coord_who", async (t) => {
+  const { turn, client, project } = await fixture(t);
+  await turn("parent");
+  await client.hset(
+    project,
+    "zombie",
+    JSON.stringify({
+      token: "old",
+      state: "active",
+      label: "zombie",
+      kept: {},
+      pending: {},
+      paths: [],
+      policy: { request: "q", mode: "work", reason: "Old instance", phase: "exclusive" },
+    }),
+  );
+  await client.call("HPEXPIRE", project, "300", "FIELDS", "1", "zombie");
+  const event = await turn("zombie");
+  assert.ok(event.tools.read && event.tools.grep, "reading stays available");
+  assert.ok(event.tools.coord_wait, "coord_wait stays available");
+  assert.ok(event.tools.coord_who);
+  assert.equal(event.tools.patch, undefined, "writing stays blocked");
+  const text = event.system.map((entry) => entry.text).join("\n");
+  assert.match(text, /lease remaining/);
+  assert.doesNotMatch(text, /coord_wait waits/, "coord_wait cannot wait for an occupied row");
+});
+
+test("a blocker the host reports as ended is swept before the refusal reaches the model", async (t) => {
+  const { tools, turn, client, project, clock } = await fixture(t);
+  await turn("parent");
+  const ghost = {
+    token: "ghost-token",
+    label: "Ghost",
+    state: "active",
+    paths: [],
+    kept: {},
+    pending: {},
+  };
+  const plant = async (row) => {
+    await client.hset(project, "ghost", JSON.stringify(row));
+    await client.call("HPEXPIRE", project, "600000", "FIELDS", "1", "ghost");
+  };
+  await invoke(tools, "coord_claim", "parent", { paths: ["other.txt"] });
+  const held = JSON.parse(await client.hget(project, "parent")).paths[0].replace("other.txt", "shared.txt");
+  await plant({ ...ghost, paths: [held], kept: { [held]: true }, keptOrder: [held] });
+  const busy = await invoke(tools, "coord_claim", "parent", { paths: ["shared.txt"] });
+  assert.match(
+    busy.content,
+    /^Conflict: shared\.txt is held by Ghost \([A-Za-z0-9]{3,6}\)\.$/,
+    "a live blocker still refuses",
+  );
+  assert.ok(await client.hget(project, "ghost"), "a live blocker keeps its row");
+  clock.ghost = { busy: 1, idle: 2 };
+  const claimed = await invoke(tools, "coord_claim", "parent", { paths: ["shared.txt"] });
+  assert.match(claimed.content, /Reserved/);
+  assert.equal(await client.hget(project, "ghost"), null, "the ended blocker's row was swept");
+});
+
+test("coord_who does not list a peer the host reports as ended and says so", async (t) => {
+  const { tools, turn, client, project, clock } = await fixture(t);
+  await turn("parent");
+  await turn("peer");
+  clock.peer = { busy: 1, idle: 2 };
+  const first = await invoke(tools, "coord_who", "parent");
+  assert.match(first.content, /Ended, no longer counted: peer \([A-Za-z0-9]{3,6}\)\.$/);
+  assert.equal(await client.hget(project, "peer"), null);
+  await turn("peer");
+  clock.parent = { busy: 1, idle: 2 };
+  const second = await invoke(tools, "coord_who", "peer");
+  assert.match(
+    second.content,
+    /^No other session is active in this project\. Ended, no longer counted: parent \([A-Za-z0-9]{3,6}\)\.$/,
+  );
+  assert.equal(await client.hget(project, "parent"), null);
+});
+
+test("coord_who goes quiet after quick repeated answers and returns after the pause", async (t) => {
+  const { tools, turn } = await fixture(t);
+  await turn("parent");
+  await turn("child");
+  await invoke(tools, "coord_claim", "parent", { paths: ["held.txt"] });
+  await invoke(tools, "coord_who", "child");
+  await invoke(tools, "coord_who", "child");
+  assert.match((await invoke(tools, "coord_who", "child")).content, /Unchanged since/);
+  const paused = await turn("child");
+  assert.equal(paused.tools.coord_who, undefined, "the tool is withdrawn while the answer cannot change");
+  assert.match(
+    paused.system.map((entry) => entry.text).join("\n"),
+    /coord_who is paused for \d+s: its answer has not changed\. Call coord_claim with wait: true, or continue the task\./,
+  );
+  assert.match(
+    (await invoke(tools, "coord_who", "child")).content,
+    /^Unchanged since the previous coord_who call\./,
+    "a direct call while paused gets the short line, not the listing",
+  );
+  await invoke(tools, "coord_release", "parent");
+  const real = Date.now();
+  t.mock.method(Date, "now", () => real + 61000);
+  assert.ok((await turn("child")).tools.coord_who, "the tool returns once the pause is over");
+  assert.doesNotMatch((await invoke(tools, "coord_who", "child")).content, /Unchanged/);
+});
+
+test("a blocker stays when the host cannot say whether it has ended", async (t) => {
+  const { tools, turn, client, project, clock } = await fixture(t);
+  await turn("parent");
+  await turn("peer");
+  await invoke(tools, "coord_claim", "peer", { paths: ["held.txt"] });
+  clock.peer = "unavailable";
+  const reply = await invoke(tools, "coord_claim", "parent", { paths: ["held.txt"] });
+  assert.match(reply.content, /^Conflict: held\.txt is held by peer \([A-Za-z0-9]{3,6}\)\.$/);
+  assert.ok(await client.hget(project, "peer"), "nothing is removed on a host failure");
+  assert.match((await invoke(tools, "coord_who", "parent")).content, /"id":"peer"/);
+  assert.ok(await client.hget(project, "peer"));
 });

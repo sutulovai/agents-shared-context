@@ -12,6 +12,7 @@ import {
   type Owner,
   type Policy,
   type Reply,
+  type Wait,
 } from "./store.js";
 
 type ID = Parameters<Plugin.Context["session"]["get"]>[0]["sessionID"];
@@ -32,7 +33,8 @@ type Member = {
   settling: Map<string, "finish" | "abandon">;
   shellNoticed?: boolean;
   statusReminderAt?: number;
-  whoStreak?: { last: string; count: number };
+  whoStreak?: { last: string; count: number; at: number };
+  whoPausedUntil?: number;
 };
 const outage =
   "Shared context unavailable. Ordinary work may overlap and exclusivity is not guaranteed; a protected build will not start without a verified grant. Check local Redis or Docker. Existing OpenCode permissions still apply.";
@@ -60,6 +62,7 @@ export const blockOn = async (
     recover: (error: unknown, blocked?: string) => Promise<string>;
     aborted: (error: unknown, blocked?: string) => Promise<string>;
     step: () => Promise<BlockStep>;
+    wait?: { mark: () => Promise<unknown>; clear: () => Promise<unknown> };
   },
 ): Promise<string> => {
   const maxMs = options.maxMs ?? 300000;
@@ -70,6 +73,7 @@ export const blockOn = async (
     while (!m.closed) {
       if (Date.now() - startedAt >= maxMs) return options.cancelled(blocked);
       signal.throwIfAborted();
+      await options.wait?.mark().catch(() => {});
       let next: BlockStep;
       try {
         next = await options.step();
@@ -87,13 +91,15 @@ export const blockOn = async (
         }
       } catch (error) {
         if (error instanceof RangeError) return pathLimit;
-        return options.recover(error, blocked);
+        return await options.recover(error, blocked);
       }
       await delay(1500, undefined, { signal });
     }
   } catch (error) {
     if (error instanceof RangeError) return pathLimit;
-    return options.aborted(error, blocked);
+    return await options.aborted(error, blocked);
+  } finally {
+    await options.wait?.clear().catch(() => {});
   }
   return options.cancelled(blocked);
 };
@@ -163,8 +169,45 @@ export default {
         m.settling.delete(call);
         m.staged.delete(call);
       }
-      return change(redis, m.scope.project, op, m.owner, paths, seconds * 1000, call, policy, expected);
+      const reply = await change(
+        redis,
+        m.scope.project,
+        op,
+        m.owner,
+        paths,
+        seconds * 1000,
+        call,
+        policy,
+        expected,
+      );
+      if (
+        reply.owner &&
+        reply.owner !== m.owner.id &&
+        (op === "probe" || op === "exclusive") &&
+        (reply.status === "conflict" ||
+          reply.status === "waiting" ||
+          reply.status === "read-only" ||
+          reply.status === "pending")
+      )
+        await sweepEnded(m, reply.owner);
+      return reply;
     };
+    async function sweepEnded(m: Member, blocker: ID): Promise<boolean> {
+      if (m.closed) return false;
+      let idle = false;
+      try {
+        const s = await ctx.session.get({ sessionID: blocker });
+        idle = s.time.idle !== undefined && s.time.idle >= (s.time.busy ?? 0);
+      } catch {
+        return false;
+      }
+      if (!idle) return false;
+      try {
+        return (await transact(m, "sweep", [], blocker)).status === "ok";
+      } catch {
+        return false;
+      }
+    }
     async function warn(id: ID, m?: Member, message = m ? outage : scopeError) {
       if (m?.warning === message || (!m && missing.has(id))) return;
       if (m) m.warning = message;
@@ -187,7 +230,16 @@ export default {
       const request = projectWait ? projectWaits.get(id) : undefined;
       const parallel =
         !projectWait && (m.child || join === "parallel" || choices.get(id) === "parallel" || m.joined);
-      const r = await transact(m, parallel ? "parallel" : "join", [], checkStatus ? "status-reminder" : undefined);
+      const ask = () =>
+        transact(m, parallel ? "parallel" : "join", [], checkStatus ? "status-reminder" : undefined);
+      let r = await ask();
+      if (
+        (r.status === "waiting" || r.status === "read-only") &&
+        r.owner &&
+        r.owner !== id &&
+        (await sweepEnded(m, r.owner))
+      )
+        r = await ask();
       if (request && projectWaits.get(id) !== request) return r;
       m.joined = r.status === "active" || (m.joined && r.status === "read-only");
       m.waiting = r.status === "waiting" || r.status === "read-only";
@@ -202,6 +254,17 @@ export default {
       }
       return r;
     }
+    const waitRecord = (m: Member, kind: Wait["kind"], paths: string[]) => ({
+      mark: () => transact(m, "wait-mark", paths, kind),
+      clear: () => transact(m, "wait-clear"),
+    });
+    const waitAge = (wait: Wait) =>
+      Number.isFinite(wait.since) ? Math.max(0, Math.floor((Date.now() - wait.since) / 1000)) : 0;
+    const waitTarget = (wait: Wait) => {
+      if (wait.kind === "exclusive") return "exclusivity";
+      const files = (Array.isArray(wait.paths) ? wait.paths : []).map((f) => f.slice(5, f.lastIndexOf("@")));
+      return files.length ? files.join(", ") : "the project";
+    };
     function stoppedNote(s: { label: string; expiresInMs: number }): string | undefined {
       if (s.expiresInMs >= seconds * 800) return undefined;
       const left =
@@ -247,6 +310,7 @@ export default {
         return reply;
       };
       let r = await stage(expected);
+      if (r.status === "conflict" && r.owner && (await sweepEnded(m, r.owner))) r = await stage(expected);
       if (r.status === "lost") {
         if (expected && m.veto?.request === expected) m.veto = undefined;
         if (strict) {
@@ -309,6 +373,8 @@ export default {
                   return;
                 }
                 if ((await transact(m, "renew")).status === "ok") return;
+                m.joined = false;
+                m.waiting = false;
                 await warn(id, m, "Previous lease lost. Recheck resources before continuing.");
               } catch {
                 await warn(id, m);
@@ -365,7 +431,14 @@ export default {
         const r = await enter(id, m, undefined, checkStatus);
         if (r.status === "active") {
           await recovered(id, m);
-          if (projectWaits.has(id)) {
+          const pausedFor = Math.ceil(((m.whoPausedUntil ?? 0) - now) / 1000);
+          if (pausedFor > 0) {
+            delete event.tools.coord_who;
+            event.system.push({
+              type: "text",
+              text: `coord_who is paused for ${pausedFor}s: its answer has not changed. Call coord_claim with wait: true, or continue the task.`,
+            });
+          } else if (projectWaits.has(id)) {
             allowTools(event.tools, ["coord_who", "coord_wait"]);
             event.system.push({ type: "text", text: "Call coord_wait to wait for the project." });
           } else if (r.statusDue && now - (m.statusReminderAt ?? -Infinity) >= statusFreshMs) {
@@ -392,8 +465,14 @@ export default {
           return;
         }
         if (r.status !== "waiting") {
-          allowTools(event.tools, ["coord_who"]);
-          event.system.push({ type: "text", text: describe(r, m) });
+          allowTools(event.tools, ["read", "glob", "grep", "coord_who", "coord_wait"]);
+          event.system.push({
+            type: "text",
+            text:
+              r.status === "occupied" || r.status === "full"
+                ? `${describe(r, m)} Until then you may read.`
+                : `${describe(r, m)} Until then you may read; coord_wait waits for the project.`,
+          });
           return;
         }
         const wait = projectWaits.has(id) || choices.get(id) === "wait";
@@ -592,6 +671,8 @@ export default {
           const signal = AbortSignal.any([context.signal, stop.signal]);
           m.veto = { request, policy, establishing: true };
           let granted = false;
+          const wait = waitRecord(m, "exclusive", []);
+          const startedAt = Date.now();
           try {
             const admitted = await enter(context.sessionID, m);
             if (admitted.status !== "active") {
@@ -600,6 +681,7 @@ export default {
             }
             while (!m.closed && m.veto?.request === request && !m.veto.releasing) {
               signal.throwIfAborted();
+              await wait.mark().catch(() => {});
               const r = await transact(m, "exclusive", [], request, policy);
               if (m.veto?.request === request) m.veto.establishing = false;
               if (r.status === "exclusive" && m.veto?.request === request && !m.veto.releasing) {
@@ -613,6 +695,13 @@ export default {
                 };
               }
               if (r.status !== "pending") return { content: describe(r, m) };
+              if (Date.now() - startedAt >= 300000) {
+                return {
+                  content: r.owner
+                    ? `Exclusivity request cancelled after 5 minutes: ${r.label ?? "another session"} (${r.owner.slice(-6)}) still has work in flight.`
+                    : "Exclusivity request cancelled after 5 minutes.",
+                };
+              }
               await delay(300, undefined, { signal });
             }
             return { content: "Exclusive request cancelled." };
@@ -621,6 +710,7 @@ export default {
             await warn(context.sessionID, m);
             return { content: outage };
           } finally {
+            await wait.clear().catch(() => {});
             if (!granted && m.veto?.request === request) {
               try {
                 await yieldVeto(m, request);
@@ -667,22 +757,41 @@ export default {
         input: empty,
         options: { codemode: false },
         async execute(_, context) {
+          let lastAnswer: string;
+          const m = await member(context.sessionID).catch(() => undefined);
+          if (!m) return { content: scopeError };
           try {
-            const m = await member(context.sessionID);
-            const r = await transact(m, "who");
+            let r = await transact(m, "who");
+            const ended: string[] = [];
+            for (const s of r.sessions) {
+              if (s.id !== context.sessionID && (await sweepEnded(m, s.id)))
+                ended.push(`${s.label} (${s.id.slice(-6)})`);
+            }
+            if (ended.length) {
+              r = await transact(m, "who");
+              m.whoStreak = undefined;
+            }
             const others = r.sessions.filter((s) => s.id !== context.sessionID);
             const stopped = others.flatMap((s) => {
               const note = stoppedNote(s);
               return note ? [`\n${note}`] : [];
             });
+            const waiting = others.flatMap((s) =>
+              s.waiting
+                ? [
+                    ` ${s.label} (${s.id.slice(-6)}) has waited ${waitAge(s.waiting)}s for ${waitTarget(s.waiting)}.`,
+                  ]
+                : [],
+            );
             let content: string;
             if (r.status !== "ok") content = describe(r, m);
             else if (others.length === 0) content = "No other session is active in this project.";
-            else content = JSON.stringify(others) + stopped.join("");
+            else content = JSON.stringify(others) + stopped.join("") + waiting.join("");
             const blocker =
               r.status === "ok" && r.sessions.some((s) => s.policy?.phase === "pending")
                 ? r.sessions.find((s) => s.id === r.owner)
                 : undefined;
+            const swept = ended.length ? ` Ended, no longer counted: ${ended.join(", ")}.` : "";
             const note = blocker
               ? ` Exclusivity is pending: ${blocker.label} (${blocker.id.slice(-6)}) still has unfinished tracked work.`
               : "";
@@ -696,17 +805,18 @@ export default {
                       paths: s.paths,
                       policy: s.policy,
                       reportedStatus: s.reportedStatus,
+                      waiting: s.waiting && { kind: s.waiting.kind, paths: s.waiting.paths },
                     })),
                   )
                 : content;
-            if (m.whoStreak?.last === signature) m.whoStreak.count += 1;
-            else m.whoStreak = { last: signature, count: 1 };
-            return {
-              content:
-                r.status === "ok" && others.length > 0 && m.whoStreak.count >= 3
-                  ? `Unchanged since the previous coord_who call.${note} This answer will not change by itself: call coord_claim with wait: true to block until held paths free up, call coord_wait to wait for the project, or ask the user to enter /coord-wait or /coord-parallel.`
-                  : content + note,
-            };
+            if (m.whoStreak?.last === signature && Date.now() - m.whoStreak.at < 30000) m.whoStreak.count += 1;
+            else m.whoStreak = { last: signature, count: 1, at: Date.now() };
+            lastAnswer =
+              r.status === "ok" && others.length > 0 && m.whoStreak.count >= 3
+                ? `Unchanged since the previous coord_who call.${note} This answer will not change by itself: call coord_claim with wait: true to block until held paths free up, call coord_wait to wait for the project, or ask the user to enter /coord-wait or /coord-parallel.`
+                : content + note + swept;
+            if (m.whoStreak.count >= 3) m.whoPausedUntil = Date.now() + 60000;
+            return { content: lastAnswer };
           } catch {
             return { content: outage };
           }
@@ -775,6 +885,7 @@ export default {
             return {
               content: await blockOn(m, signal, context, {
                 cancelled,
+                wait: waitRecord(m, "paths", paths),
                 recover: async (_error, blocked) => {
                   if (signal.aborted) return cancelled(blocked);
                   await warn(context.sessionID, m);
@@ -810,6 +921,41 @@ export default {
         },
       });
       editor.add({
+        name: "coord_release",
+        description:
+          "Release kept files this session has finished with. Without paths, release every kept file of this session.",
+        input: {
+          type: "object",
+          properties: { paths: { type: "array", items: { type: "string" } } },
+          additionalProperties: false,
+        },
+        options: { codemode: false },
+        async execute(raw, context) {
+          const m = await member(context.sessionID).catch(() => undefined);
+          if (!m) return { content: scopeError };
+          const requested = ((raw as { paths?: string[] }).paths ?? []).filter((f) => f);
+          if (requested.some((f) => Buffer.byteLength(f) > pathByteLimit)) throw new Error(pathLimit);
+          const paths = requested.length ? await fileResources(m.scope, requested) : [];
+          try {
+            await enter(context.sessionID, m);
+            const r = await transact(m, "release", paths);
+            if (r.status !== "released") return { content: describe(r, m) };
+            const held = (r.pending ?? []).map((f) => f.slice(5, f.lastIndexOf("@")));
+            return {
+              content:
+                `Released ${r.released} path(s).` +
+                (held.length
+                  ? ` Still reserved by a tool call in progress: ${held.join(", ")}.`
+                  : " None of them is reserved for this session now."),
+            };
+          } catch (error) {
+            if (error instanceof RangeError) return { content: pathLimit };
+            await warn(context.sessionID, m);
+            return { content: outage };
+          }
+        },
+      });
+      editor.add({
         name: "coord_wait",
         description:
           "Wait until you can proceed. In a project that is busy or read-only, waits for admission. In a parallel session, waits until no other session holds the given paths, or any files when paths are omitted. Stop the tool to cancel.",
@@ -832,6 +978,7 @@ export default {
           try {
             const content = await blockOn(m, signal, context, {
               cancelled: (blocked) => `Wait cancelled.${blocked ? ` Last status: ${blocked}` : ""}`,
+              wait: waitRecord(m, paths.length ? "paths" : "project", paths),
               recover: async () => {
                 await warn(context.sessionID, m);
                 return outage;

@@ -317,6 +317,18 @@ const server = http.createServer(async (req, res) => {
       ];
     } else if (scenario === "rollback" && actor === "owner" && step === 2) {
       call = ["patch", { patchText: patch("denied.txt", "should not exist") }];
+    } else if (scenario === "blocking-claim" && actor === "owner" && step === 2) {
+      let recorded = false;
+      for (let i = 0; i < 200 && !recorded; i++) {
+        await delay(100);
+        recorded = (await snapshot()).some((p) => p.waiting?.kind === "paths");
+      }
+      assert.ok(recorded, "The blocked claim did not record its wait");
+      call = ["coord_who", {}];
+    } else if (scenario === "blocking-claim" && actor === "owner" && step === 3) {
+      assert.match(text, /has waited \d+s for [^"]*shared\.txt/);
+      console.log("PASS: coord_who showed the peer's recorded wait for the held file.");
+      await hold;
     } else if (actor === "owner" && (step === 2 || (scenario === "rollback" && step === 3))) {
       await hold;
     } else if (actor === "peer" && step === 1) {

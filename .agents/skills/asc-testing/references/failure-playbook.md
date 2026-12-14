@@ -20,6 +20,7 @@ Symptoms met in this repository, what each one actually was, and the guard that 
 | A notice appended to a tool result is missing                                      | `result.content` was an array of parts, not a string                                                             | Handle both shapes                                                                     |
 
 | Every test that calls a helper fails with `ReferenceError` | The helper was a `const` declared after the tests | Declare helpers above the first `test()` |
+| A test fails with an unhandled `AbortError` after a tool call is aborted, only once a `finally` with `await` was added | `return <rejected promise>` in a `catch` before an awaiting `finally` is reported as an unhandled rejection (Node 26.13.1) | `return await` the promise; the test aborts at about 20 ms, so a 300 ms abort hides it |
 | A test deletes Redis state and nothing changes | The fixture had lost the field that holds the project key, so it deleted `undefined` | Print the value inside the assertion before trusting it |
 | The test process stays alive for a minute after the last test | The unload hook waited on an already-resolved promise and never unloaded the plugin; its Redis connection stayed open | One unload function per fixture, shared by the test and the hook |
 | Assertions fail after a key-format change | Tests compared whole resource keys | Compare paths with the tree suffix removed |

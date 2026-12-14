@@ -14,6 +14,12 @@ export interface Participant {
   expiresInMs: number;
   policy?: Policy & { scope: "project"; phase: "pending" | "exclusive" };
   reportedStatus?: { text: string; reference?: string; updatedAt: number; stale: boolean };
+  waiting?: Wait;
+}
+export interface Wait {
+  kind: "paths" | "project" | "exclusive";
+  paths?: string[];
+  since: number;
 }
 export const statusFreshMs = 600000;
 export const maxPaths = 256;
@@ -38,7 +44,11 @@ export type Operation =
   | "share"
   | "veto"
   | "status"
-  | "who";
+  | "who"
+  | "release"
+  | "wait-mark"
+  | "wait-clear"
+  | "sweep";
 export interface Reply {
   status:
     | "active"
@@ -51,7 +61,9 @@ export interface Reply {
     | "full"
     | "exclusive"
     | "pending"
-    | "read-only";
+    | "read-only"
+    | "released";
+  released?: number;
   sessions: Participant[];
   owner?: string;
   label?: string;
@@ -64,8 +76,8 @@ export interface Reply {
 
 const transact = `
 local key, op, id, token, label, ttl = KEYS[1], unpack(ARGV,1,5)
-local function answer(status, sessions, owner, path, reason, ownerLabel, statusDue, pending, lease)
-  return cjson.encode({status=status, sessions=sessions, owner=owner, path=path, reason=reason, label=ownerLabel,statusDue=statusDue,pending=pending,leaseMs=lease})
+local function answer(status, sessions, owner, path, reason, ownerLabel, statusDue, pending, lease, released)
+  return cjson.encode({status=status, sessions=sessions, owner=owner, path=path, reason=reason, label=ownerLabel,statusDue=statusDue,pending=pending,leaseMs=lease,released=released})
 end
 local function nowMs()
   local time=redis.call('TIME')
@@ -85,7 +97,7 @@ end
 local value=redis.call('HGET',key,id)
 local self=value and normalize(cjson.decode(value))
 if self and self.token~=token and (op=='join' or op=='parallel') then
-  if self.policy or not hasWork(self) then return answer('occupied',nil,nil,nil,nil,nil,nil,nil,redis.call('HPTTL',key,'FIELDS',1,id)[1]) end
+  if self.policy then return answer('occupied',nil,nil,nil,nil,nil,nil,nil,redis.call('HPTTL',key,'FIELDS',1,id)[1]) end
   self.token=token
   self.label=label
 end
@@ -94,6 +106,14 @@ if op=='leave' then
   if not self then return answer('lost') end
   redis.call('HDEL',key,id)
   return answer('ok')
+end
+if op=='sweep' then
+  local target=ARGV[6]
+  if target=='' or target==id then return answer('lost') end
+  local row=redis.call('HGET',key,target)
+  if not row then return answer('lost') end
+  redis.call('HDEL',key,target)
+  return answer('ok',nil,target,nil,nil,cjson.decode(row).label)
 end
 if op=='renew' then
   if not self then return answer('lost') end
@@ -135,7 +155,7 @@ local call=ARGV[6]
 for i=10,#ARGV do paths[ARGV[i]]=true end
 local override=self and self.policy and self.policy.phase=='exclusive' and self.policy.mode=='work'
 local peers={}
-local gate, gateOwner, gateLabel, draining
+local gate, gateOwner, gateLabel, draining, drainingLabel
 local now=(op=='project-probe' or op=='who' or call=='status-reminder') and nowMs() or 0
 local hasActivePeer=false
 local function statusStale(report)
@@ -146,7 +166,7 @@ if op=='who' or op=='join' or op=='parallel' or op=='exclusive' or op=='claim' o
   for i=1,#rows,2 do
     local p=normalize(cjson.decode(rows[i+1]))
     if p.policy then gate=p.policy; gateOwner=rows[i]; gateLabel=p.label end
-    if (op=='exclusive' or op=='who') and (hasWork(p) or (p.kept['build:checkout'] and not (rows[i]==id and p.policy and p.policy.phase=='exclusive'))) then draining=rows[i] end
+    if (op=='exclusive' or op=='who') and (hasWork(p) or (p.kept['build:checkout'] and not (rows[i]==id and p.policy and p.policy.phase=='exclusive'))) then draining, drainingLabel = rows[i], p.label end
     if op=='who' or (rows[i]~=id and p.state=='active') then
       if rows[i]~=id and p.state=='active' then hasActivePeer=true end
       if op=='project-probe' and (not p.projectWaitUntil or p.projectWaitUntil<=now or next(p.pending)) then
@@ -167,6 +187,7 @@ if op=='who' or op=='join' or op=='parallel' or op=='exclusive' or op=='claim' o
         table.insert(peers,{id=rows[i],label=p.label,state=p.state,paths=shown,
           pathsTotal=#p.paths,
           reportedStatus=report,
+          waiting=p.waiting,
           policy=p.policy and {scope='project',mode=p.policy.mode,reason=p.policy.reason,phase=p.policy.phase},
           expiresInMs=redis.call('HPTTL',key,'FIELDS',1,rows[i])[1]})
       end
@@ -177,6 +198,7 @@ if op=='who' then return answer('ok',peers,draining) end
 if op=='project-probe' then
   local blocked=(gate and gateOwner~=id) or #peers>0
   self.projectWaitUntil=blocked and now+4000 or nil
+  if not blocked then self.waiting=nil end
   self.projectWaitRequest=blocked and call or nil
   redis.call('HSET',key,id,cjson.encode(self))
   redis.call('HPEXPIRE',key,ttl,'FIELDS',1,id)
@@ -188,6 +210,11 @@ if op=='probe' then
   if not self or self.state~='active' then return answer('waiting') end
   if gate and gateOwner~=id and (gate.phase=='pending' or gate.mode~='stable-build') then
     return answer('read-only',nil,gateOwner,nil,gate.reason,gateLabel)
+  end
+  if self.waiting then
+    self.waiting=nil
+    redis.call('HSET',key,id,cjson.encode(self))
+    redis.call('HPEXPIRE',key,ttl,'FIELDS',1,id)
   end
   return answer('ok')
 end
@@ -204,6 +231,39 @@ local function keep(row,f)
     table.insert(row.keptOrder,f)
   end
 end
+if op=='wait-mark' or op=='wait-clear' then
+  if op=='wait-clear' then self.waiting=nil
+  elseif not (self.waiting and self.waiting.kind==call and cjson.encode(self.waiting.paths)==cjson.encode(collect(paths))) then
+    self.waiting={kind=call,since=nowMs()}
+    if next(paths) then self.waiting.paths=collect(paths) end
+  end
+  redis.call('HSET',key,id,cjson.encode(self))
+  redis.call('HPEXPIRE',key,ttl,'FIELDS',1,id)
+  return answer(op=='wait-mark' and 'waiting' or 'ok')
+end
+if op=='release' then
+  local inFlight={}
+  for _,pendingPaths in pairs(self.pending) do for _,f in ipairs(pendingPaths) do inFlight[f]=true end end
+  local released,held,order,all=0,{}, {},{}
+  for _,f in ipairs(self.keptOrder) do
+    if inFlight[f] then
+      table.insert(held,f)
+      table.insert(order,f)
+    elseif self.kept[f] and (next(paths)==nil or paths[f]) then
+      self.kept[f]=nil
+      released=released+1
+    else table.insert(order,f) end
+  end
+  for f in pairs(paths) do if inFlight[f] and not self.kept[f] then table.insert(held,f) end end
+  table.sort(held)
+  self.keptOrder=order
+  for f in pairs(self.kept) do all[f]=true end
+  for _,pendingPaths in pairs(self.pending) do for _,f in ipairs(pendingPaths) do all[f]=true end end
+  self.paths=collect(all)
+  redis.call('HSET',key,id,cjson.encode(self))
+  redis.call('HPEXPIRE',key,ttl,'FIELDS',1,id)
+  return answer('released',nil,nil,nil,nil,nil,nil,held,nil,released)
+end
 local status='ok'
 if op=='parallel' or op=='join' then
   if gate and gateOwner~=id then status='read-only'
@@ -217,6 +277,7 @@ elseif op=='exclusive' then
   self.policy=self.policy or {request=call,mode=ARGV[7],reason=ARGV[8],phase='pending'}
   if not draining then self.policy.phase='exclusive' end
   status=self.policy.phase
+  if status=='exclusive' then self.waiting=nil end
   if status=='exclusive' and self.policy.mode=='stable-build' then keep(self,'build:checkout') end
 elseif op=='share' then
   if not self.policy or self.policy.request~=call then return answer('lost') end
@@ -243,6 +304,7 @@ elseif op=='claim' or op=='stage' then
     if next(paths) then self.pending[call]=collect(paths) else self.pending[call]=nil end
   end
   status='acquired'
+  if op=='claim' then self.waiting=nil end
 elseif op=='finish' or op=='abandon' then
   if op=='finish' then for _,f in ipairs(self.pending[call] or {}) do keep(self,f) end end
   self.pending[call]=nil
@@ -273,7 +335,7 @@ if op=='join' or op=='parallel' then
   for c in pairs(self.pending) do table.insert(selfPending,c) end
   table.sort(selfPending)
 end
-return answer(status,peers,status=='read-only' and gateOwner or (status=='pending' and draining or nil),nil,status=='read-only' and gate.reason or nil,status=='read-only' and gateLabel or nil,statusDue or nil,selfPending)
+return answer(status,peers,status=='read-only' and gateOwner or (status=='pending' and draining or nil),nil,status=='read-only' and gate.reason or nil,(status=='read-only' and gateLabel or nil) or (status=='pending' and drainingLabel or nil),statusDue or nil,selfPending)
 `;
 
 type ScriptClient = Redis & { coordTransact?: (...args: unknown[]) => Promise<unknown> };

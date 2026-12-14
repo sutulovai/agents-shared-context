@@ -224,7 +224,6 @@ test("expired token cannot renew or delete a replacement, even with the same ses
   await new Promise((resolve) => setTimeout(resolve, 65));
   await run("parallel", newOwner);
   await run("claim", newOwner, ["x"]);
-  assert.equal((await run("parallel", a)).status, "occupied");
   assert.equal((await run("renew", a)).status, "lost");
   assert.equal((await run("leave", a)).status, "lost");
   assert.deepEqual((await run("who", a)).sessions[0].paths, ["x"]);
@@ -308,7 +307,7 @@ test("join and parallel replies list the session's own recorded pending calls", 
   await Promise.all([a, b].map((o) => run("leave", o)));
 });
 
-test("a reloaded session adopts its own row only when recorded work is in flight", async () => {
+test("a reloaded session adopts its own row unless the row holds a policy", async () => {
   await run("parallel", a);
   await call("stage", a, "c1", ["x"]);
   const r = await run("join", { ...a, token: "replacement" });
@@ -319,13 +318,17 @@ test("a reloaded session adopts its own row only when recorded work is in flight
   await run("leave", { ...a, token: "replacement" });
   await run("parallel", b);
   await run("claim", b, ["y"]);
-  assert.equal((await run("parallel", { ...b, token: "stale" })).status, "occupied");
+  const reloaded = { ...b, token: "stale" };
+  assert.equal((await run("parallel", reloaded)).status, "active");
+  assert.equal((await run("renew", b)).status, "lost");
+  assert.equal((await run("claim", reloaded, ["y"])).status, "acquired");
+  assert.equal((await run("leave", b)).status, "lost");
   const granted = JSON.parse(await redis.hget(key, b.id));
   granted.policy = { request: "q", mode: "work", reason: "Release verification", phase: "pending" };
   granted.pending = { z: ["busy"] };
   await redis.hset(key, b.id, JSON.stringify(granted));
-  assert.equal((await run("parallel", { ...b, token: "stale" })).status, "occupied");
-  await run("leave", b);
+  assert.equal((await run("parallel", { ...b, token: "newer" })).status, "occupied");
+  await run("leave", reloaded);
 });
 
 test("row keeps TTL after projectWait clear and early return", async () => {
@@ -481,6 +484,7 @@ test("a legacy row with kept paths but no order is adoptable under the cap", asy
 
 test("occupied reply carries the remaining lease", async () => {
   await run("parallel", a);
+  await veto(a);
   const r = await run("parallel", { ...a, token: "stale" });
   assert.equal(r.status, "occupied");
   assert.ok(r.leaseMs > 598000 && r.leaseMs <= 600000, `leaseMs=${r.leaseMs}`);
@@ -523,4 +527,146 @@ test("ops reach Redis through one defined script with EVALSHA and an EVAL fallba
   } finally {
     monitor.disconnect();
   }
+});
+
+test("release frees kept paths and keeps the rest", async () => {
+  await run("parallel", a);
+  await run("parallel", b);
+  await run("claim", a, ["one", "two", "three"]);
+  const reply = await run("release", a, ["one", "two"]);
+  assert.equal(reply.status, "released");
+  assert.equal(reply.released, 2);
+  assert.deepEqual((await run("who", a)).sessions.find((s) => s.id === a.id).paths, ["three"]);
+  assert.equal((await run("claim", b, ["one"])).status, "acquired");
+  await Promise.all([a, b].map((o) => run("leave", o)));
+});
+
+test("release without paths frees every kept path", async () => {
+  await run("parallel", a);
+  await run("claim", a, ["one", "two", "three"]);
+  assert.equal((await run("release", a)).released, 3);
+  assert.deepEqual((await run("who", a)).sessions.find((s) => s.id === a.id).paths, []);
+  await run("leave", a);
+});
+
+test("release keeps a path held by a staged call", async () => {
+  await run("parallel", a);
+  await run("parallel", b);
+  await call("stage", a, "m1", ["one"]);
+  assert.deepEqual(
+    (({ status, released, pending }) => ({ status, released, pending }))(await run("release", a, ["one"])),
+    { status: "released", released: 0, pending: ["one"] },
+  );
+  assert.equal((await run("claim", b, ["one"])).status, "conflict");
+  await Promise.all([a, b].map((o) => run("leave", o)));
+});
+
+test("release of a path another session keeps reports zero", async () => {
+  await run("parallel", a);
+  await run("parallel", b);
+  await run("claim", a, ["held"]);
+  assert.equal((await run("release", b, ["held"])).released, 0);
+  assert.deepEqual((await run("who", b)).sessions.find((s) => s.id === a.id).paths, ["held"]);
+  await Promise.all([a, b].map((o) => run("leave", o)));
+});
+
+test("release without membership creates none", async () => {
+  const stranger = { id: "session-stranger", token: "none", label: "Stranger" };
+  assert.equal((await run("release", stranger, ["held"])).status, "lost");
+  assert.equal(
+    (await run("who", a)).sessions.find((s) => s.id === stranger.id),
+    undefined,
+  );
+});
+
+const waitMark = (owner, kind, paths = []) => change(redis, key, "wait-mark", owner, paths, 600000, kind);
+const ageWait = async (owner, ms) => {
+  const row = JSON.parse(await redis.hget(key, owner.id));
+  row.waiting.since -= ms;
+  await redis.hset(key, owner.id, JSON.stringify(row));
+  await redis.call("HPEXPIRE", key, "600000", "FIELDS", 1, owner.id);
+  return row;
+};
+const rowOf = async (owner) => JSON.parse(await redis.hget(key, owner.id));
+
+test("who shows a recorded wait, and a second mark keeps its start time", async () => {
+  await run("parallel", b);
+  await waitMark(b, "paths", ["held"]);
+  const wait = (await run("who", b)).sessions.find((s) => s.id === b.id).waiting;
+  assert.equal(wait.kind, "paths");
+  assert.deepEqual(wait.paths, ["held"]);
+  assert.ok(Math.abs(Date.now() - wait.since) < 10000, "since must be a current timestamp");
+  await new Promise((resolve) => setTimeout(resolve, 1100));
+  await waitMark(b, "paths", ["held"]);
+  assert.equal((await rowOf(b)).waiting.since, wait.since);
+  await run("wait-clear", b);
+  assert.equal((await rowOf(b)).waiting, undefined);
+  await run("leave", b);
+});
+
+test("a successful claim removes the wait", async () => {
+  await run("parallel", a);
+  await run("parallel", b);
+  await run("claim", a, ["held"]);
+  await waitMark(b, "paths", ["held"]);
+  assert.equal((await run("claim", b, ["held"])).status, "conflict");
+  assert.ok((await rowOf(b)).waiting, "a refused claim keeps the wait");
+  await run("release", a);
+  assert.equal((await run("claim", b, ["held"])).status, "acquired");
+  assert.equal((await rowOf(b)).waiting, undefined);
+  await Promise.all([a, b].map((o) => run("leave", o)));
+});
+
+test("a granted exclusivity request removes the wait", async () => {
+  await run("parallel", a);
+  await waitMark(a, "exclusive");
+  assert.equal((await rowOf(a)).waiting.kind, "exclusive");
+  assert.equal(
+    (await change(redis, key, "exclusive", a, [], 600000, "r", { mode: "work", reason: "Rework" })).status,
+    "exclusive",
+  );
+  assert.equal((await rowOf(a)).waiting, undefined);
+  await change(redis, key, "share", a, [], 600000, "r");
+  await run("leave", a);
+});
+
+test("a wait mark changes neither admission nor paths nor the lease", async () => {
+  await run("parallel", b);
+  await waitMark(b, "project");
+  const row = await rowOf(b);
+  assert.equal(row.state, "active");
+  assert.deepEqual(Object.keys(row.paths), []);
+  assert.deepEqual(row.waiting.paths, undefined);
+  assert.ok((await redis.call("HPTTL", key, "FIELDS", 1, b.id))[0] > 0);
+  await run("leave", b);
+});
+
+test("a wait mark without membership is lost", async () => {
+  const stranger = { id: "session-stranger", token: "none", label: "Stranger" };
+  assert.equal((await waitMark(stranger, "paths", ["held"])).status, "lost");
+  assert.equal(await rowOf(stranger), null);
+});
+
+test("sweep removes another session's row, never the caller's, and creates no row", async () => {
+  await run("parallel", a);
+  await run("parallel", b);
+  await run("claim", b, ["held"]);
+  const gone = await change(redis, key, "sweep", a, [], 600000, b.id);
+  assert.equal(gone.status, "ok");
+  assert.equal(gone.owner, b.id);
+  assert.equal(gone.label, b.label);
+  assert.deepEqual(
+    (await run("who", a)).sessions.map((s) => s.id),
+    [a.id],
+  );
+  assert.equal((await run("claim", a, ["held"])).status, "acquired");
+  assert.equal((await change(redis, key, "sweep", a, [], 600000, a.id)).status, "lost");
+  assert.equal((await change(redis, key, "sweep", a, [], 600000, "nobody")).status, "lost");
+  const stranger = { id: "session-stranger", token: "none", label: "Stranger" };
+  assert.equal((await change(redis, key, "sweep", stranger, [], 600000, b.id)).status, "lost");
+  assert.equal(
+    (await run("who", a)).sessions.find((s) => s.id === stranger.id),
+    undefined,
+  );
+  await run("leave", a);
 });
