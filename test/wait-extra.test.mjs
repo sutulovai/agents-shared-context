@@ -361,7 +361,7 @@ test("after the exclusivity deadline the same session can request exclusivity ag
     result: { content: "ok" },
   });
   const second = await invoke(tools, "coord_exclusive", "parent", { mode: "work", reason: "Second attempt" });
-  assert.match(second.content, /exclusive/);
+  assert.match(second.content, /^Exclusive in this working tree/);
   assert.doesNotMatch(second.content, /already requested/);
   assert.doesNotMatch(second.content, /cancelled after 5 minutes/);
   assert.equal((await policy())?.phase, "exclusive");
@@ -378,4 +378,56 @@ test("coord_who reports a peer whose wait record has no usable start time withou
   const reply = await invoke(tools, "coord_who", "parent");
   assert.match(reply.content, /peer \([A-Za-z0-9]{3,6}\) has waited 0s for /);
   assert.doesNotMatch(reply.content, /NaN/);
+});
+
+test("a waiting merge-turn request names the holder in progress, cancels with its status, and takes a released turn", async (t) => {
+  const { tools, turn, client, project } = await fixture(t, { titles: { parent: "Reworking auth" } });
+  await turn("parent");
+  await turn("child");
+  await invoke(tools, "coord_merge_turn", "parent", { reason: "Release 1.2" });
+  const waitRow = async () => JSON.parse(await client.hget(project, "child")).waiting;
+  const ctl = new AbortController();
+  t.after(() => ctl.abort());
+  const progress = [];
+  const first = tools
+    .get("coord_merge_turn")
+    .execute(
+      { reason: "Release 1.3", wait: true },
+      { sessionID: "child", signal: ctl.signal, progress: async (update) => progress.push(update) },
+    );
+  first.catch(() => {});
+  for (let i = 0; i < 200 && !(await waitRow()); i++) await delay(10);
+  assert.equal((await waitRow())?.kind, "merge");
+  for (let i = 0; i < 200 && !progress.length; i++) await delay(10);
+  assert.equal(progress[0]?.title, "Waiting for session Reworking auth (parent). Stop the tool to cancel.");
+  assert.match(
+    (await invoke(tools, "coord_who", "parent")).content,
+    /child \(child\) has waited \d+s for the project merge turn\./,
+  );
+  ctl.abort();
+  assert.match(
+    (await first).content,
+    /^Merge turn request cancelled\. Last status: Merge turn held by Reworking auth \(parent\) for \d+s \(Release 1\.2\)\.$/,
+  );
+  for (let i = 0; i < 100 && (await waitRow()); i++) await delay(10);
+  assert.equal(await waitRow(), undefined);
+  const second = tools
+    .get("coord_merge_turn")
+    .execute(
+      { reason: "Release 1.3", wait: true },
+      { sessionID: "child", signal: new AbortController().signal, progress: async () => {} },
+    );
+  second.catch(() => {});
+  for (let i = 0; i < 200 && (await waitRow())?.kind !== "merge"; i++) await delay(10);
+  assert.equal((await waitRow())?.kind, "merge");
+  assert.equal(
+    (await invoke(tools, "coord_merge_turn", "parent", { release: true })).content,
+    "Merge turn released.",
+  );
+  assert.match(
+    (await second).content,
+    /^Merge turn held by this session for \d+s \(Release 1\.3\)\. It blocks only other merge-turn requests; edits and builds in any working tree are not blocked\. Release it with coord_merge_turn release when the merge ends\.$/,
+  );
+  for (let i = 0; i < 100 && (await waitRow()); i++) await delay(10);
+  assert.equal(await waitRow(), undefined);
 });

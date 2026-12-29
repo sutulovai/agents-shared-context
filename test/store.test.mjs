@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { before, after, test } from "node:test";
 import { Redis } from "ioredis";
-import { change } from "../dist/store.js";
+import { buildKey, change } from "../dist/store.js";
 
 let redis;
 const key = `asc-test:${randomUUID()}`;
@@ -12,6 +12,22 @@ const run = (op, owner, paths = [], ttl = 600000, project = key) => change(redis
 const call = (op, owner, id, files = []) => change(redis, key, op, owner, files, 600000, id);
 const veto = (owner, mode = "work", ttl = 600000) =>
   change(redis, key, "exclusive", owner, [], ttl, "request", { mode, reason: "Release verification" });
+const inTree =
+  (tree) =>
+  (op, owner, paths = [], ttl = 600000) =>
+    change(redis, key, op, owner, paths, ttl, "", undefined, "", tree);
+const stageIn = (tree, owner, id, files) =>
+  change(redis, key, "stage", owner, files, 600000, id, undefined, "", tree);
+const vetoIn = (tree, owner, request = "request", mode = "work") =>
+  change(redis, key, "exclusive", owner, [], 600000, request, { mode, reason: "Release verification" }, "", tree);
+const shareIn = (tree, owner, request = "request") =>
+  change(redis, key, "share", owner, [], 600000, request, undefined, "", tree);
+const turnIn = (tree, owner, reason, ttl = 600000) =>
+  change(redis, key, "turn", owner, [], ttl, "", undefined, "", tree, reason);
+const releaseTurnIn = (tree, owner) =>
+  change(redis, key, "turn-release", owner, [], 600000, "", undefined, "", tree);
+const relocateIn = (tree, owner) => change(redis, key, "relocate", owner, [], 600000, "", undefined, "", tree);
+const treeRow = async (owner) => JSON.parse(await redis.hget(key, owner.id));
 
 test("exclusive work mode lets the holder edit a file another session keeps claiming", async () => {
   await run("parallel", a);
@@ -669,4 +685,211 @@ test("sweep removes another session's row, never the caller's, and creates no ro
     undefined,
   );
   await run("leave", a);
+});
+
+const treeA = inTree("tree-a");
+const treeB = inTree("tree-b");
+const clean = (...owners) => Promise.all(owners.map((o) => run("leave", o)));
+
+test("a work policy gates only sessions in the holder's working tree", async () => {
+  const peerA = { ...a, id: "peer-a", token: "peer-a", label: "Tree A peer" };
+  const guestB = { ...a, id: "guest-b", token: "guest-b", label: "Tree B newcomer" };
+  const guestA = { ...a, id: "guest-a", token: "guest-a", label: "Tree A newcomer" };
+  await treeA("parallel", a);
+  await treeB("parallel", b);
+  assert.equal((await vetoIn("tree-a", a)).status, "exclusive");
+  assert.equal((await treeA("claim", a, ["held-a"])).status, "acquired");
+  assert.equal((await treeB("claim", b, ["held-b"])).status, "acquired");
+  assert.equal((await treeA("join", peerA)).status, "read-only");
+  assert.equal((await treeA("claim", peerA, ["other"])).status, "read-only");
+  await treeB("leave", b);
+  assert.equal((await treeB("join", guestB)).status, "active");
+  assert.equal((await treeA("join", guestA)).status, "read-only");
+  await clean(a, b, peerA, guestB, guestA);
+});
+
+test("in-flight work and a kept build slot in another tree do not drain an exclusivity request", async () => {
+  const peerA = { ...a, id: "peer-a", token: "peer-a", label: "Tree A peer" };
+  await treeA("parallel", a);
+  await treeB("parallel", b);
+  await treeA("parallel", peerA);
+  await treeB("claim", b, ["build:checkout@tree-b"]);
+  await stageIn("tree-b", b, "edit", ["busy"]);
+  assert.equal((await vetoIn("tree-a", a, "r1")).status, "exclusive");
+  assert.equal((await treeA("who", a)).owner, undefined);
+  await shareIn("tree-a", a, "r1");
+  await treeA("claim", peerA, ["build:checkout@tree-a"]);
+  const slot = await vetoIn("tree-a", a, "r2");
+  assert.deepEqual([slot.status, slot.owner, slot.label], ["pending", peerA.id, peerA.label]);
+  assert.equal((await treeA("who", a)).owner, peerA.id);
+  await treeA("release", peerA, ["build:checkout@tree-a"]);
+  assert.equal((await vetoIn("tree-a", a, "r2")).status, "exclusive");
+  await shareIn("tree-a", a, "r2");
+  await stageIn("tree-a", peerA, "edit", ["busy-a"]);
+  assert.equal((await vetoIn("tree-a", a, "r3")).status, "pending");
+  await clean(a, b, peerA);
+});
+
+test("the build slot is one resource per working tree", async () => {
+  const peerA = { ...a, id: "peer-a", token: "peer-a", label: "Tree A peer" };
+  assert.equal(buildKey(""), "build:checkout");
+  assert.equal(buildKey("tree-a"), "build:checkout@tree-a");
+  await treeA("parallel", a);
+  await treeB("parallel", b);
+  await treeA("parallel", peerA);
+  await treeA("claim", a, ["build:checkout@tree-a"]);
+  assert.equal((await stageIn("tree-b", b, "build", ["build:checkout@tree-b"])).status, "acquired");
+  const blocked = await stageIn("tree-a", peerA, "build", ["build:checkout@tree-a"]);
+  assert.deepEqual([blocked.status, blocked.owner, blocked.path], ["conflict", a.id, "build:checkout@tree-a"]);
+  await treeA("release", a);
+  await treeA("leave", peerA);
+  assert.equal((await vetoIn("tree-a", a, "request", "stable-build")).status, "exclusive");
+  const granted = await treeRow(a);
+  assert.deepEqual(Object.keys(granted.kept), ["build:checkout@tree-a"]);
+  assert.deepEqual(granted.paths, ["build:checkout@tree-a"]);
+  assert.deepEqual(granted.keptOrder, ["build:checkout@tree-a"]);
+  await clean(a, b);
+  await run("parallel", a);
+  assert.equal((await veto(a, "stable-build")).status, "exclusive");
+  assert.deepEqual((await treeRow(a)).paths, ["build:checkout"]);
+  await clean(a);
+});
+
+test("a project probe sees only the caller's working tree", async () => {
+  const peerA = { ...a, id: "peer-a", token: "peer-a", label: "Tree A peer" };
+  await treeA("parallel", a);
+  await treeB("parallel", b);
+  assert.equal((await treeA("project-probe", a)).status, "ok");
+  assert.equal((await vetoIn("tree-b", b)).status, "exclusive");
+  const unblocked = await treeA("project-probe", a);
+  assert.equal(unblocked.status, "ok", "a policy in another tree must not make the caller read-only");
+  await treeA("parallel", peerA);
+  const waiting = await treeA("project-probe", a);
+  assert.deepEqual([waiting.status, waiting.owner, waiting.label], ["waiting", peerA.id, peerA.label]);
+  assert.equal((await vetoIn("tree-a", peerA)).status, "exclusive");
+  const readOnly = await treeA("project-probe", a);
+  assert.deepEqual([readOnly.status, readOnly.owner, readOnly.label], ["read-only", peerA.id, peerA.label]);
+  await clean(a, b, peerA);
+});
+
+test("who shows a policy only in the holder's tree and carries the merge turn from any tree", async () => {
+  await treeA("parallel", a);
+  await treeB("parallel", b);
+  assert.equal((await vetoIn("tree-a", a)).status, "exclusive");
+  const fromA = (await treeA("who", a)).sessions;
+  assert.equal(fromA.find((s) => s.id === a.id).policy.scope, "worktree");
+  assert.equal(fromA.find((s) => s.id === b.id).policy, undefined);
+  const fromB = (await treeB("who", b)).sessions;
+  assert.equal(fromB.find((s) => s.id === a.id).policy, undefined);
+  assert.equal(fromB.find((s) => s.id === b.id).policy, undefined);
+  assert.equal((await turnIn("tree-a", a, "Release 1.2")).status, "ok");
+  const holder = (await treeB("who", b)).sessions.find((s) => s.id === a.id);
+  assert.equal(holder.turn.reason, "Release 1.2");
+  assert.ok(Number.isInteger(holder.turn.since) && holder.turn.since > 0);
+  assert.equal((await treeB("who", b)).sessions.find((s) => s.id === b.id).turn, undefined);
+  await clean(a, b);
+});
+
+test("one session per project holds the merge turn until release, leave, expiry or sweep", async () => {
+  const stranger = { ...a, id: "stranger", token: "none", label: "Stranger" };
+  assert.equal((await turnIn("tree-b", stranger, "Release")).status, "lost");
+  assert.equal(await treeRow(stranger), null);
+  await treeA("parallel", a);
+  await treeB("parallel", b);
+  const taken = await turnIn("tree-a", a, "Release 1.2");
+  assert.equal(taken.status, "ok");
+  assert.ok(Number.isInteger(taken.since) && taken.since > 0, `since=${taken.since}`);
+  const refused = await turnIn("tree-b", b, "Release 1.3");
+  assert.deepEqual(
+    [refused.status, refused.owner, refused.label, refused.reason, refused.since],
+    ["conflict", a.id, a.label, "Release 1.2", taken.since],
+  );
+  const again = await turnIn("tree-a", a, "Another reason");
+  assert.equal(again.status, "ok");
+  assert.equal(again.since, taken.since);
+  assert.equal((await treeRow(a)).turn.reason, "Release 1.2");
+  assert.equal((await releaseTurnIn("tree-a", a)).status, "released");
+  assert.equal((await treeRow(a)).turn, undefined);
+  assert.equal((await releaseTurnIn("tree-a", a)).status, "lost");
+  assert.equal((await turnIn("tree-b", b, "Release 1.3")).status, "ok");
+  await treeB("leave", b);
+  assert.equal((await turnIn("tree-a", a, "Release 1.4")).status, "ok");
+  assert.equal((await releaseTurnIn("tree-a", a)).status, "released");
+  assert.equal((await turnIn("tree-a", a, "Release 1.5", 25)).status, "ok");
+  await new Promise((resolve) => setTimeout(resolve, 65));
+  assert.equal(await treeRow(a), null);
+  await treeB("parallel", b);
+  assert.equal((await turnIn("tree-b", b, "Release 1.6")).status, "ok");
+  await treeA("parallel", a);
+  assert.equal((await turnIn("tree-a", a, "Release 1.7")).status, "conflict");
+  assert.equal((await releaseTurnIn("tree-b", b)).status, "released");
+  assert.equal((await turnIn("tree-a", a, "Release 1.7")).status, "ok");
+  assert.equal((await change(redis, key, "sweep", b, [], 600000, a.id)).status, "ok");
+  assert.equal((await turnIn("tree-b", b, "Release 1.8")).status, "ok");
+  assert.equal((await releaseTurnIn("tree-b", b)).status, "released");
+  const waiter = { ...a, id: "waiter", token: "waiter", label: "Waiter" };
+  assert.equal((await treeB("join", waiter)).status, "waiting");
+  assert.equal((await turnIn("tree-b", waiter, "Too early")).status, "waiting");
+  assert.equal((await treeRow(waiter)).turn, undefined);
+  assert.equal(
+    (await change(redis, key, "wait-mark", waiter, [], 600000, "merge", undefined, "", "tree-b")).status,
+    "waiting",
+  );
+  const wait = (await treeA("who", a)).sessions.find((s) => s.id === waiter.id).waiting;
+  assert.equal(wait.kind, "merge");
+  await clean(b, waiter);
+});
+
+test("turn-check verifies the caller's turn without writing a row", async () => {
+  const checkIn = (tree, owner) => change(redis, key, "turn-check", owner, [], 600000, "", undefined, "", tree);
+  assert.equal((await checkIn("tree-a", a)).status, "lost");
+  assert.equal(await treeRow(a), null, "a lost check must not create a row");
+  await treeA("parallel", a);
+  assert.equal((await checkIn("tree-a", a)).status, "lost");
+  const taken = await turnIn("tree-a", a, "Release 1.2");
+  const held = await checkIn("tree-a", a);
+  assert.deepEqual([held.status, held.reason, held.since], ["ok", "Release 1.2", taken.since]);
+  assert.equal((await releaseTurnIn("tree-a", a)).status, "released");
+  assert.equal((await checkIn("tree-a", a)).status, "lost");
+  assert.equal((await treeRow(a)).turn, undefined);
+  await clean(a);
+});
+
+test("relocate moves a row to another tree, keeping the turn and the status report", async () => {
+  const stranger = { ...a, id: "stranger", token: "none", label: "Stranger" };
+  const peerA = { ...a, id: "peer-a", token: "peer-a", label: "Tree A peer" };
+  assert.equal((await relocateIn("tree-b", stranger)).status, "lost");
+  await treeA("parallel", a);
+  assert.equal((await vetoIn("tree-a", a)).status, "exclusive");
+  await treeA("claim", a, ["kept-file"]);
+  await stageIn("tree-a", a, "edit", ["busy"]);
+  assert.equal(
+    (await change(redis, key, "status", a, [], 600000, JSON.stringify({ text: "Merging" }))).status,
+    "ok",
+  );
+  assert.equal((await turnIn("tree-a", a, "Release 1.2")).status, "ok");
+  assert.equal(
+    (await change(redis, key, "wait-mark", a, [], 600000, "merge", undefined, "", "tree-a")).status,
+    "waiting",
+  );
+  assert.equal((await relocateIn("tree-b", a)).status, "ok");
+  const row = await treeRow(a);
+  assert.equal(row.tree, "tree-b");
+  assert.deepEqual(Object.keys(row.paths), []);
+  assert.deepEqual(Object.keys(row.kept), []);
+  assert.deepEqual(Object.keys(row.keptOrder), []);
+  assert.deepEqual(row.pending, {});
+  assert.equal(row.policy, undefined);
+  assert.equal(row.waiting, undefined);
+  assert.equal(row.projectWaitUntil, undefined);
+  assert.equal(row.turn.reason, "Release 1.2");
+  assert.equal(row.reportedStatus.text, "Merging");
+  assert.equal(row.state, "active");
+  await treeB("parallel", b);
+  await treeA("parallel", peerA);
+  const guest = { ...a, id: "guest", token: "g", label: "Guest" };
+  assert.equal((await treeA("parallel", guest)).status, "active");
+  assert.equal((await vetoIn("tree-b", a)).status, "exclusive");
+  assert.equal((await treeB("claim", b, ["x"])).status, "read-only");
+  await clean(a, b, peerA, guest);
 });

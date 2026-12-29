@@ -45,6 +45,7 @@ Each entry was observed on OpenCode `2.3.2` and Redis `7.4` during development. 
 - A nested `opencode` started from inside an OpenCode session inherits `OPENCODE*` variables that attach it to the parent's context. Strip them, and `CMUX*`, from the child environment.
 - `opencode serve --hostname 127.0.0.1 --port <n>` starts a private server. Clients then need `OPENCODE_PASSWORD`.
 - `opencode api <method> <path>` reaches the shared background service. `DELETE /api/session/{id}` removes a session.
+- In a linked git worktree, `git rev-parse --path-format=absolute --show-toplevel --git-common-dir` prints two absolute paths: the worktree's top level and the canonical checkout's git common directory. The plugin derives the project key from the common directory and the working tree from the top level, so sessions in linked worktrees share one project and gate only their own tree. Observed on git 2.50.1 (Apple Git-155).
 
 ## Redis
 

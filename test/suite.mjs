@@ -48,6 +48,7 @@ try {
     "join-cancel",
     "peer-status",
     "blocking-claim",
+    "worktrees",
     "build",
     "phantom",
     "veto",

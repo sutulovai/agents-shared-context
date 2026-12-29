@@ -36,6 +36,26 @@ if (scenario === "nested") {
   execFileSync("git", ["init", "--quiet", directory]);
   await mkdir(path.join(directory, "module"));
 }
+let linkedTree = "";
+if (scenario === "worktrees") {
+  execFileSync("git", ["init", "--quiet", directory]);
+  execFileSync("git", [
+    "-C",
+    directory,
+    "-c",
+    "user.name=x",
+    "-c",
+    "user.email=x@example.com",
+    "-c",
+    "commit.gpgsign=false",
+    "commit",
+    "--allow-empty",
+    "-qm",
+    "fixture",
+  ]);
+  linkedTree = path.join(root, "linked");
+  execFileSync("git", ["-C", directory, "worktree", "add", "--quiet", "--detach", linkedTree]);
+}
 if (process.env.ASC_TRACE) {
   const probe = path.join(directory, ".opencode/plugins/probe");
   await mkdir(probe, { recursive: true });
@@ -88,6 +108,7 @@ async function rawRows() {
     client.disconnect();
   }
 }
+const buildSlot = (p) => p === "build:checkout" || p.startsWith("build:checkout@");
 let online = true;
 let dropStage = scenario === "ambiguous-deny";
 let droppedStage = false;
@@ -144,6 +165,15 @@ let peerAdmitted;
 const admitted = new Promise((resolve) => {
   peerAdmitted = resolve;
 });
+let resolveWorktreeTurn;
+const worktreeTurnTaken = new Promise((resolve) => {
+  resolveWorktreeTurn = resolve;
+});
+let resolveWorktreeWho;
+const worktreeWhoAnswered = new Promise((resolve) => {
+  resolveWorktreeWho = resolve;
+});
+let ownerDone;
 let peerAsked;
 const peerReady = new Promise((resolve) => {
   peerAsked = resolve;
@@ -243,7 +273,7 @@ const server = http.createServer(async (req, res) => {
     } else if (scenario === "phantom" && actor === "peer" && step === 1) {
       const participants = await snapshot();
       assert.ok(
-        participants.some((p) => p.paths.includes("build:checkout")),
+        participants.some((p) => p.paths.some(buildSlot)),
         JSON.stringify(participants),
       );
       peerAsked();
@@ -297,6 +327,48 @@ const server = http.createServer(async (req, res) => {
         "patch",
         { patchText: "*** Begin Patch\n*** Update File: shared.txt\n@@\n-owner\n+claimed\n*** End Patch" },
       ];
+    } else if (scenario === "worktrees" && actor === "owner" && step === 1) {
+      call = ["coord_status", { text: "Preparing the main-checkout merge" }];
+    } else if (scenario === "worktrees" && actor === "owner" && step === 2) {
+      let exclusive = false;
+      for (let i = 0; i < 100 && !exclusive; i++) {
+        exclusive = (await snapshot()).some((p) => p.policy?.phase === "exclusive");
+        if (!exclusive) await delay(100);
+      }
+      assert.ok(exclusive, `The worktree session never held exclusivity: ${JSON.stringify(await snapshot())}`);
+      call = [
+        "patch",
+        { patchText: "*** Begin Patch\n*** Update File: shared.txt\n@@\n-original\n+owner\n*** End Patch" },
+      ];
+    } else if (scenario === "worktrees" && actor === "owner" && step === 3) {
+      assert.equal(await readFile(path.join(directory, "shared.txt"), "utf8"), "owner\n");
+      assert.doesNotMatch(text, /Read-only|Conflict/);
+      call = ["coord_merge_turn", { reason: "main" }];
+    } else if (scenario === "worktrees" && actor === "owner" && step === 4) {
+      resolveWorktreeTurn();
+      assert.match(text, /Merge turn held by this session/);
+      await worktreeWhoAnswered;
+      call = ["coord_merge_turn", { release: true }];
+    } else if (scenario === "worktrees" && actor === "peer" && step === 1) {
+      call = ["coord_exclusive", { mode: "work", reason: "Rework in worktree" }];
+    } else if (scenario === "worktrees" && actor === "peer" && step === 2) {
+      assert.match(text, /Exclusive in this working tree/);
+      await worktreeTurnTaken;
+      call = ["coord_merge_turn", { reason: "feature" }];
+    } else if (scenario === "worktrees" && actor === "peer" && step === 3) {
+      assert.match(text, /Merge turn held by OWNER_CASE \([A-Za-z0-9]{6}\)/);
+      assert.match(text, /Call coord_merge_turn with wait: true to wait for it\./);
+      call = ["coord_who", {}];
+    } else if (scenario === "worktrees" && actor === "peer" && step === 4) {
+      assert.match(text, /Project merge turn held by OWNER_CASE \([A-Za-z0-9]{6}\) for \d+s \(main\)\./);
+      assert.doesNotMatch(text, /"scope":"project"/);
+      resolveWorktreeWho();
+      const exited = await ownerDone;
+      assert.equal(exited.code, 0, exited.output);
+      call = ["coord_merge_turn", { reason: "feature" }];
+    } else if (scenario === "worktrees" && actor === "peer" && step === 5) {
+      assert.match(text, /Merge turn held by this session/);
+      call = ["coord_who", {}];
     } else if (joinScenario && actor === "peer" && step > 1) {
       if (step === 2 && scenario !== "join-parallel") call = ["coord_wait", {}];
       else if (step === (scenario === "join-parallel" ? 2 : 3))
@@ -412,22 +484,26 @@ if (globalManaged) {
   await writeFile(path.join(root, "config/opencode/opencode.json"), JSON.stringify({ plugins: [pluginEntry] }));
 }
 const projectPlugins = globalManaged ? extras : [pluginEntry, ...extras];
-await writeFile(
-  path.join(directory, "opencode.json"),
-  JSON.stringify({
-    plugins: projectPlugins,
-    ...(scenario === "deny" ? { permissions: [{ action: "edit", resource: "offline.txt", effect: "deny" }] } : {}),
-    providers: {
-      openai: {
-        env: ["ASC_LOCAL_KEY"],
-        package: "@opencode/ai/providers/openai-compatible",
-        settings: { baseURL: `http://127.0.0.1:${server.address().port}/v1` },
-        models: { "gpt-5-fixture": { capabilities: { tools: true }, limit: { context: 64000, output: 1024 } } },
-      },
+const projectConfig = JSON.stringify({
+  plugins: projectPlugins,
+  ...(scenario === "deny" ? { permissions: [{ action: "edit", resource: "offline.txt", effect: "deny" }] } : {}),
+  providers: {
+    openai: {
+      env: ["ASC_LOCAL_KEY"],
+      package: "@opencode/ai/providers/openai-compatible",
+      settings: { baseURL: `http://127.0.0.1:${server.address().port}/v1` },
+      models: { "gpt-5-fixture": { capabilities: { tools: true }, limit: { context: 64000, output: 1024 } } },
     },
-    model: "openai/gpt-5-fixture",
-  }),
-);
+  },
+  model: "openai/gpt-5-fixture",
+});
+await writeFile(path.join(directory, "opencode.json"), projectConfig);
+if (scenario === "worktrees") await writeFile(path.join(linkedTree, "opencode.json"), projectConfig);
+const sessionDirectory = (prompt) => {
+  if (scenario === "nested" && prompt === "PEER_CASE") return path.join(directory, "module");
+  if (scenario === "worktrees" && prompt === "PEER_CASE") return linkedTree;
+  return directory;
+};
 function run(prompt, api) {
   const child = spawn(
     "opencode",
@@ -444,7 +520,7 @@ function run(prompt, api) {
       prompt,
     ],
     {
-      cwd: scenario === "nested" && prompt === "PEER_CASE" ? path.join(directory, "module") : directory,
+      cwd: sessionDirectory(prompt),
       env,
       stdio: ["ignore", "pipe", "pipe"],
     },
@@ -465,6 +541,7 @@ function run(prompt, api) {
 }
 try {
   const owner = run("OWNER_CASE");
+  ownerDone = owner.done;
   if (scenario === "ambiguous-deny") {
     for (let i = 0; i < 200 && (calls.get("owner") ?? 0) < 3 && !errors.length; i++) await delay(50);
     assert.equal(errors.length, 0, errors.join(";"));
@@ -501,7 +578,7 @@ try {
   } else if (scenario === "phantom") {
     let staged = false;
     for (let i = 0; i < 100 && !staged && !errors.length; i++) {
-      staged = (await snapshot()).some((p) => p.paths.includes("build:checkout"));
+      staged = (await snapshot()).some((p) => p.paths.some(buildSlot));
       if (!staged) await delay(100);
     }
     assert.ok(staged, `Owner never recorded the build stage: ${JSON.stringify(await rawRows())}`);
@@ -566,7 +643,9 @@ try {
     }
   } else {
     for (let n = 0; n < 400; n++) {
-      const ownerSteps = scenario === "rollback" ? 3 : 2;
+      let ownerSteps = 2;
+      if (scenario === "rollback") ownerSteps = 3;
+      if (scenario === "worktrees") ownerSteps = 1;
       const ownerBusy =
         scenario === "build"
           ? await readFile(path.join(directory, "builds")).then(
@@ -578,7 +657,7 @@ try {
       if (owner.child.exitCode !== null || errors.length) break;
       await delay(100);
     }
-    if (!["build", "failed-build", "join-default-wait", "peer-status"].includes(scenario))
+    if (!["build", "failed-build", "join-default-wait", "peer-status", "worktrees"].includes(scenario))
       assert.equal(
         await readFile(path.join(directory, "shared.txt"), "utf8"),
         "owner\n",
@@ -644,18 +723,45 @@ try {
       assert.match(owner.output(), /Status updated/);
       assert.match(result.output, /Preparing the response contract/);
       console.log("PASS: peer status is visible on demand; context contains only a generic reminder.");
+    } else if (scenario === "worktrees") {
+      assert.equal(errors.length, 0, errors.join(";"));
+      const outputs = (stream) =>
+        stream
+          .split("\n")
+          .filter(Boolean)
+          .map((line) => {
+            try {
+              return JSON.parse(line);
+            } catch {
+              return undefined;
+            }
+          })
+          .filter((e) => e?.type === "tool_use")
+          .map((e) => String(e.part.state.output ?? ""));
+      const peerSaid = outputs(result.output).join("\n");
+      const ownerSaid = outputs(owner.output()).join("\n");
+      assert.match(peerSaid, /Exclusive in this working tree/);
+      assert.match(peerSaid, /Merge turn held by OWNER_CASE \([A-Za-z0-9]{6}\)/);
+      assert.match(peerSaid, /Project merge turn held by OWNER_CASE \([A-Za-z0-9]{6}\) for \d+s \(main\)\./);
+      assert.match(peerSaid, /This session has held the project merge turn for \d+s \(feature\)\./);
+      assert.match(ownerSaid, /Merge turn held by this session/);
+      assert.match(ownerSaid, /Merge turn released\./);
+      assert.doesNotMatch(`${ownerSaid}\n${peerSaid}`, /Read-only|Conflict|"scope":"project"/);
+      console.log(
+        "PASS: exclusivity and the merge turn stayed scoped to their working trees across two linked worktrees.",
+      );
     } else if (scenario === "veto") {
       assert.equal(errors.length, 0, errors.join(";"));
       assert.match(result.output, /Read-only:.*Final verification/);
       await assert.rejects(readFile(path.join(directory, "during-build.txt")), { code: "ENOENT" });
       for (let i = 0; i < 100 && (calls.get("owner") ?? 0) < 4; i++) await delay(50);
-      assert.ok((await snapshot()).every((p) => !p.policy && !p.paths.includes("build:checkout")));
+      assert.ok((await snapshot()).every((p) => !p.policy && !p.paths.some(buildSlot)));
       console.log(
         "PASS: already-admitted parallel peer denied a stale patch during stable build, allowed to read; sharing resumed at build exit.",
       );
     } else if (scenario === "failed-build") {
       assert.equal(await readFile(path.join(directory, "builds"), "utf8"), "invoked\ninvoked\n");
-      assert.ok((await snapshot()).every((s) => !s.paths.includes("build:checkout")));
+      assert.ok((await snapshot()).every((s) => !s.paths.some(buildSlot)));
       console.log("PASS: a failed build freed its reservation while the owner session remained busy.");
     } else if (scenario === "build") {
       assert.equal(await readFile(path.join(directory, "builds"), "utf8"), "invoked\n", result.output);

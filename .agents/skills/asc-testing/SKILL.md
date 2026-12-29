@@ -42,7 +42,7 @@ To run the suite on another platform, share the Redis container's network namesp
 
 ## Where a new test goes
 
-- **Lua behaviour** (new operation, conflict rule, expiry): `test/store.test.mjs`. Call `change()` directly. Watch the test fail for the expected reason before editing the script.
+- **Lua behaviour** (new operation, conflict rule, expiry): `test/store.test.mjs`. Call `change()` directly. Watch the test fail for the expected reason before editing the script, and run the new test by name pattern for its red run: while only the TypeScript wrapper is extended, the old script reads the new argument as a path and the whole store suite goes red with unrelated failures.
 - **Pure functions** (`isBuild`, `mayWrite`, path normalization): `test/resources.test.mjs`, table-driven with literal expectations.
 - **Plugin wiring** (hooks, tool results, warnings): `test/child.test.mjs`. Build a fake `ctx` with `fixture(t)`, then call hooks and tools directly.
 - **Something only a real server can show** (permission resources, tools offered per request, idle events): a new scenario in `test/acceptance.mjs`, registered in `test/suite.mjs`.
@@ -58,6 +58,7 @@ What `fixture(t, options)` gives a test, and what tripped tests that ignored it:
 - `cleanup()` unloads the plugin once. A test that calls it must still get the unload from the hook; the hook reuses the same promise.
 - A second top-level session is admitted in parallel by default and does not wait for admission. Pass `join: "ask"` in the fixture options to reproduce the wait prompt; the session ID `child` is admitted in parallel even then.
 - `invoke(tools, name, sessionId, input, signal)` calls a tool. Define helpers before the first `test()` call: a `const` at the end of the file is still uninitialized when tests run, and every test that uses it fails with `ReferenceError`.
+- `directories` is a per-session directory map: `directories.set("peer", linked)` points one session's next operation at another directory, which is how a test moves a session between working trees. Real linked worktrees are created in the test with `git worktree add` and removed in `t.after`.
 
 Resource keys look like `file:src/a.ts@1a2b3c4d`: the suffix identifies the working tree. A test that compares keys strips the suffix; a test that only needs the path uses `startsWith`. Session IDs are not hexadecimal; match them with `[A-Za-z0-9]{6}`.
 
@@ -76,7 +77,7 @@ Facts about this harness:
 - Tool result `content` may be a string or an array of parts. Handle both when appending a notice, or the notice is silently dropped for one shape.
 - `test/suite.mjs` installs the packed tarball into a throwaway consumer directory and asserts its exact file list. It runs each scenario against that install, not against the source tree.
 
-Pick a scenario name and branch on `ASC_SCENARIO`. Scenarios that inject their own Redis endpoint (`outage`, `recover`, `deny`) are unmanaged-only in `test/suite.mjs`, because they cannot run against the managed install.
+Pick a scenario name and branch on `ASC_SCENARIO`. The `worktrees` scenario runs the packed plugin in two real linked worktrees of one repository and proves that same-named files, builds and exclusivity stop at the working tree. Scenarios that inject their own Redis endpoint (`outage`, `recover`, `deny`) are unmanaged-only in `test/suite.mjs`, because they cannot run against the managed install.
 
 Three guards exist because each one caught a real harness defect. Do not remove them:
 
@@ -109,7 +110,7 @@ Decide from the evidence whether the plugin, the harness, the prompt, or the mod
 
 ## Live-model scenarios
 
-`test/live.mjs` needs `ASC_LIVE_MODEL`, `ASC_SCENARIO` (`gate`, `conflict`, `stable-build`, `blocking-claim`, `empty-project`) and `REDIS_URL`. It creates a throwaway Git project, starts archived sessions through the user's real OpenCode service, and deletes them afterwards. Starting sessions correctly is its own topic: read skill `opencode-live-sessions` first. The model-facing behaviours it caught are listed in [references/live-model-findings.md](references/live-model-findings.md).
+`test/live.mjs` needs `ASC_LIVE_MODEL`, `ASC_SCENARIO` (`gate`, `conflict`, `stable-build`, `blocking-claim`, `empty-project`, `merge-turn`) and `REDIS_URL`. It creates a throwaway Git project, starts archived sessions through the user's real OpenCode service, and deletes them afterwards. `merge-turn` proves a real model takes the project's merge turn, is refused while a peer holds it, and releases it with `release: true`. Starting sessions correctly is its own topic: read skill `opencode-live-sessions` first. The model-facing behaviours it caught are listed in [references/live-model-findings.md](references/live-model-findings.md).
 
 Ask the user which model to use before the first run. A small model can skip a step and report it as done; rerun a suspicious failure on a stronger model before calling it a plugin defect.
 

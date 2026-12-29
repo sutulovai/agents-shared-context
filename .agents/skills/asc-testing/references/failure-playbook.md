@@ -28,6 +28,8 @@ Symptoms met in this repository, what each one actually was, and the guard that 
 | An id suffix does not match `[0-9a-f]{6}` | Session IDs are base-62, not hexadecimal | `[A-Za-z0-9]{6}` |
 | Every live scenario fails at once, including one that passed a minute ago | A shell command recreated the Redis container but kept the old port variable | Take the port from the container after starting it, in the same command |
 | `ASC_INSTALL=global-managed npm run test:acceptance` stops with "No Redis is listening" | The Redis precheck ran for the one mode that needs no external Redis | The suite skips the precheck for that mode |
+| Adding a Lua argument turns the whole store suite red with unrelated failures | The TypeScript wrapper was extended before the script: the old script reads the new argument as a path | Run the new test by name pattern for its red run, then extend the script |
+| `node --test` hangs after the tests with "Command queue state error" | An ioredis `monitor()` race; seen once in four full runs | Kill the run, remove the Redis container, rerun once, and report it |
 | A new scenario passes alone and fails in the suite, or the reverse | Another run left a container on the port the scenario assumed free | Reset-fixture assertions; check `docker ps -a` before judging |
 
 ## Model behaviour in live runs

@@ -29,7 +29,9 @@ Rules live in Lua when two sessions can race for them. Rules live in TypeScript 
 - **One call, not a loop.** An LLM-facing tool returns a terminal, decided outcome in one call. Any inspect, acquire, block, re-check cycle runs inside the plugin — atomically in Lua or as a blocking call that retries server-side — never as model turns. A blocked model left to poll `coord_who` made ~77 polls until its context burned; one blocking `coord_claim` with `wait: true` replaced that state machine, and the live model then polled zero times through 40 owner edits.
 - **Nothing is stored that is not needed for coordination.** Session IDs, titles, relative paths, tokens, a short reason. No prompts, diffs or credentials.
 - **Bounds everywhere.** 128 sessions per project, 256 paths per session, 32 concurrent provisional calls, 160 characters for a reason. Each has a visible status (`full`), never a silent drop.
-- **A file belongs to one working tree.** Linked worktrees share a project but not files: a file resource carries a hash of its working tree. Builds and exclusivity stay project-wide.
+- **A file belongs to one working tree.** Linked worktrees share a project but not files: a file resource carries a hash of its working tree. Exclusivity, the incumbent veto, the in-flight drain, the build slot, admission under `join: "ask"` and the project wait gate only sessions of the same working tree; the `coord_who` listing, the status reminder and the merge turn stay project-wide.
+- **The merge turn rides the holder's row.** Stored on the holder's row under its lease: renewed with it, lost with it. It blocks only other merge-turn requests — no shell command is gated, it is advisory like the shell-write notice. The holder's belief is verified against Redis at each model request (`turn-check` in the `context` hook), and a lost turn is reported once. `coord_share` never frees it; a holder can always release it, even when read-only.
+- **A session's working tree follows its session directory.** The scope used to be cached per member, so a session that used a coord tool and then moved within one run kept the old tree and gated the wrong one. The scope is re-derived at each operation: a tree change inside one project (`relocate`) drops the old tree's kept paths, in-flight entries, policy, wait record and project-wait bookkeeping, and keeps the peer report and a held merge turn; a move to another project ends membership.
 - **Memory defers to Redis.** A veto, membership or claim that Redis no longer holds is gone. The next operation rejoins from ordinary admission instead of refusing with `lost`.
 - **The lock explains itself.** Every fact a decision depends on is readable from the stored row: a pending marker or in-flight path kept only in one process's memory is invisible to peers and lost on reload. (2026-11-28 phantom-drain: provisional work tracked only in process memory left stale rows no survivor could settle or verify.)
 - **No phantom in-flight work.** A finished tool call whose provisional claim was not acknowledged is settled on the next successful operation, or every exclusivity request stays pending.
@@ -71,12 +73,13 @@ Report findings merged, most severe first, each with file:line, the case that tr
 ARGV 1..5   op, id, token, label, ttl
 ARGV 6      call id (message:id) for provisional claims and veto requests
 ARGV 7      policy mode
-ARGV 8      policy reason
+ARGV 8      policy reason; the merge-turn reason when no policy is given
 ARGV 9      expected veto request for a build that requires stable sources
-ARGV 10..   paths
+ARGV 10     tree id
+ARGV 11..   paths
 ```
 
-`wait-mark` carries its wait kind in ARGV 6 and stamps `since` from Redis time on the first mark only, so retries never reset a wait's age. Operations that compare against peers are listed in one `if` before the `HGETALL`. A new read-only operation must also return before the `HSET` at the end; `probe` shows the pattern. Every return path after a write must leave `pending`, `kept`, `policy` and `build:checkout` in a state that matches what the caller will do next.
+`wait-mark` carries its wait kind in ARGV 6 and stamps `since` from Redis time on the first mark only, so retries never reset a wait's age. `answer()` takes an 11th parameter, `since`, so a reply can carry an age stamped by Redis. The operations that compare against peers carry the tree id as `ARGV 10` and gate on rows of the same tree; the merge turn itself is project-wide, and `relocate` is the one operation that changes a row's tree. `turn-check` is read-only and returns before the final `HSET`. Operations that compare against peers are listed in one `if` before the `HGETALL`. A new read-only operation must also return before the `HSET` at the end; `probe` shows the pattern. Every return path after a write must leave `pending`, `kept`, `policy` and `build:checkout` in a state that matches what the caller will do next.
 
 ## Things that broke before
 
@@ -94,6 +97,8 @@ Plugin:
 - A model that distrusts a quiet command reruns it. The tool result of a finished stable build states that source protection ended, so a rerun asks for it again.
 - The unused `drop` operation was removed from the Lua script and the `Operation` union together. An operation with no caller in `src/index.ts` is dead code.
 - `coord_who` guidance fired on an empty project and outlived the turn that earned it (2026-12-05). The repeat counter resets only when the answer changes, so after three bare calls every later empty answer told the model to claim or wait for nothing, and a live session polled about 37 times. Guidance now needs a listed peer, and the third identical answer is one unchanged line that keeps the pending-lock sentence.
+- A session that called a coord tool and then moved into a worktree within one run kept the working tree computed at its first operation: the scope was cached per member, so its exclusivity and build slot gated the wrong tree. The scope is now re-derived from the session directory at each operation, and a tree change inside one project relocates the row.
+- A row or a caller without a tree id (`same()` in the script) is treated as project-wide: its policy gates every tree and every tree's policy gates it, so a mixed-version project over-gates instead of under-gating, and a legacy build slot without a tree suffix drains nobody. Keep that rule when touching the script; it is the rolling-upgrade guarantee.
 
 Working in the repository as an agent:
 

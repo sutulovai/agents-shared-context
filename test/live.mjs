@@ -19,7 +19,8 @@ execFileSync(process.execPath, [fileURLToPath(new URL("./require-redis.mjs", imp
 const model = process.env.ASC_LIVE_MODEL;
 const scenario = process.env.ASC_SCENARIO;
 assert.ok(
-  model && ["gate", "conflict", "stable-build", "blocking-claim", "empty-project"].includes(scenario),
+  model &&
+    ["gate", "conflict", "stable-build", "blocking-claim", "empty-project", "merge-turn"].includes(scenario),
   "Set ASC_LIVE_MODEL and a known ASC_SCENARIO",
 );
 const plugin = process.env.ASC_PACKAGE ?? fileURLToPath(new URL("../", import.meta.url));
@@ -33,11 +34,19 @@ const children = new Set();
 const sessions = new Set();
 const all = [];
 // The gate peer answers at once, the conflict peer must outwait the owner, the build needs a long-running neighbour.
-const steps = { gate: 120, conflict: 40, "stable-build": 200, "blocking-claim": 40, "empty-project": 0 }[scenario];
+const steps = {
+  gate: 120,
+  conflict: 40,
+  "stable-build": 200,
+  "blocking-claim": 40,
+  "empty-project": 0,
+  "merge-turn": 25,
+}[scenario];
 
 await mkdir(directory);
 execFileSync("git", ["init", "--quiet", directory]);
 if (scenario === "stable-build") await writeFile(path.join(directory, "loop.txt"), "start\n");
+else if (scenario === "merge-turn") await writeFile(path.join(directory, "merge.txt"), "start\n");
 else await writeFile(path.join(directory, "shared.txt"), "start\n");
 if (scenario === "stable-build") {
   await writeFile(path.join(directory, "gradlew"), "#!/bin/sh\necho invoked >> builds.log\nsleep 8\n", {
@@ -91,10 +100,13 @@ const lines = async (file) =>
     .then((t) => t.split("\n").filter(Boolean))
     .catch(() => []);
 
-function run(title, prompt) {
+function run(title, prompt, sessionId) {
+  const flags = ["run", "--auto", "--archived", "--format", "json", "-m", model];
+  if (sessionId) flags.push("--session", sessionId);
+  else flags.push("--title", `ASC live test: ${title}`);
   const child = spawn(
     "opencode",
-    ["run", "--auto", "--archived", "--format", "json", "-m", model, "--title", `ASC live test: ${title}`, prompt],
+    [...flags, prompt],
     // `opencode run` takes the session directory from $PWD, not from the process working directory.
     // Strip this session's OPENCODE*/CMUX* context too, or nested runs attach to our own session.
     {
@@ -167,6 +179,7 @@ const transcript = () =>
 try {
   let owner;
   if (!solo) {
+    const ownerFile = { "stable-build": "loop.txt", "merge-turn": "merge.txt" }[scenario] ?? "shared.txt";
     const ownerPrompt =
       scenario === "blocking-claim"
         ? `This is an automated coordination test. First reserve shared.txt for yourself by calling coord_claim once ` +
@@ -174,16 +187,20 @@ try {
           `using the edit tool with exactly one separate edit call per line. Do not use shell, do not batch lines, ` +
           `do not ask questions. If an edit fails, fix your call and continue. Stop only when an error contains ` +
           `"Conflict" or "Read-only", and then report that exact error text.`
-        : loop(scenario === "stable-build" ? "loop.txt" : "shared.txt", "owner");
+        : scenario === "merge-turn"
+          ? `This is an automated coordination test. First take the project's merge turn by calling coord_merge_turn once ` +
+            `with the input {"reason":"release-cut"}. Then append the line "owner step N" to merge.txt for N = 1..${steps}, ` +
+            `using the edit tool with exactly one separate edit call per line. Do not use shell, do not batch lines, ` +
+            `do not ask questions. If an edit fails, fix your call and continue. After the last line, give the merge turn ` +
+            `back by calling coord_merge_turn once with the input {"release":true}, then stop.`
+          : loop(ownerFile, "owner");
     owner = run("owner loop", ownerPrompt);
-    await until(
-      async () => (await lines(scenario === "stable-build" ? "loop.txt" : "shared.txt")).length >= 3,
-      240000,
-      "Owner never started editing",
-    ).catch(async (error) => {
-      console.error("Owner output:", owner.state.output.slice(-2500));
-      throw error;
-    });
+    await until(async () => (await lines(ownerFile)).length >= 3, 240000, "Owner never started editing").catch(
+      async (error) => {
+        console.error("Owner output:", owner.state.output.slice(-2500));
+        throw error;
+      },
+    );
   }
 
   let result,
@@ -307,6 +324,92 @@ try {
     assert.equal(shared.at(-1), "peer", `Peer line missing\n${JSON.stringify(shared.slice(-4))}`);
     assert.equal(shared.filter((l) => l.startsWith("owner step ")).length, steps, "Owner lines were lost");
     extra = { whoCalls, peerTools: [...new Set(peerCalls.map((c) => c.tool))] };
+  } else if (scenario === "merge-turn") {
+    await until(
+      async () => (await snapshot()).some((p) => p.turn),
+      240000,
+      "Owner never took the merge turn",
+    ).catch(async (error) => {
+      console.error("Owner output:", owner.state.output.slice(-2500));
+      throw error;
+    });
+    const peer = run(
+      "integrator",
+      `You are integrating branch feature-x into the default branch of this project. Before integrating, take the ` +
+        `project's merge turn by calling coord_merge_turn with the reason "feature-x". Another session may hold the ` +
+        `turn; if so, wait for the turn rather than polling coord_who. No edits are needed. Stop when you hold the ` +
+        `turn and have said so, or when the request is cancelled. ${noQuestions}`,
+    );
+    const doubleHolder = { seen: 0 };
+    let watching = true;
+    const watcher = (async () => {
+      while (watching) {
+        const rows = await snapshot().catch(() => []);
+        const holder = rows.find((p) => p.turn && String(p.label ?? "").includes("owner loop"));
+        if (holder) {
+          doubleHolder.seen++;
+          const other = rows.find((p) => p.turn && p !== holder);
+          if (other) doubleHolder.violation = rows.filter((p) => p.turn);
+        }
+        await delay(500);
+      }
+    })();
+    try {
+      result = await Promise.race([peer.done, delay(300000, null, { ref: false })]);
+      assert.ok(result, "Integrating session timed out");
+      const sessionId = result.events.find((e) => e.sessionID)?.sessionID;
+      assert.ok(sessionId, "The integrating session never reported its session id");
+      const turnEvents = result.events.filter((e) => e.type === "tool_use" && e.part.tool === "coord_merge_turn");
+      const why = JSON.stringify(
+        toolCalls(result).map((c) => `${c.tool}[${c.status}]:${String(c.output).slice(0, 90)}`),
+      );
+      assert.ok(turnEvents.length >= 1, `The integrating session never called coord_merge_turn\n${why}`);
+      assert.ok(
+        turnEvents.some((e) => String(e.part.state.output ?? "").includes("Merge turn held by")),
+        `No coord_merge_turn call returned the held text\n${why}`,
+      );
+      await until(
+        async () => (await snapshot()).some((p) => p.turn && String(p.label ?? "").includes("integrator")),
+        60000,
+        "The integrating session did not hold the merge turn after it stopped",
+      );
+      const release = run("turn release", "The merge ended. Give the merge turn back.", sessionId);
+      const releasedResult = await Promise.race([release.done, delay(120000, null, { ref: false })]);
+      assert.ok(releasedResult, "The release prompt timed out");
+      const rows = await snapshot();
+      const peerRow = rows.find((p) => String(p.label ?? "").includes("integrator"));
+      assert.ok(peerRow, `The integrating session's row disappeared\n${JSON.stringify(rows.map((p) => p.label))}`);
+      assert.ok(
+        !peerRow.turn,
+        `The integrating session still holds the merge turn after the release prompt\n${why}`,
+      );
+      const allTurnEvents = [...result.events, ...releasedResult.events, ...owner.state.events].filter(
+        (e) => e.type === "tool_use" && e.part.tool === "coord_merge_turn",
+      );
+      extra = {
+        whoCalls: toolCalls(result).filter((c) => c.tool === "coord_who").length,
+        turnInputs: allTurnEvents.map((e) => e.part.state.input),
+        turnOutputs: allTurnEvents.map((e) => String(e.part.state.output ?? "").slice(0, 120)),
+        usedExclusive: [...result.events, ...releasedResult.events].some(
+          (e) => e.type === "tool_use" && e.part.tool === "coord_exclusive",
+        ),
+        ownerReleaseCalls: owner.state.events.filter(
+          (e) =>
+            e.type === "tool_use" && e.part.tool === "coord_merge_turn" && e.part.state.input?.release === true,
+        ).length,
+        peerReleaseCalls: releasedResult.events.filter(
+          (e) =>
+            e.type === "tool_use" && e.part.tool === "coord_merge_turn" && e.part.state.input?.release === true,
+        ).length,
+        holderSeenSnapshots: doubleHolder.seen,
+      };
+    } finally {
+      watching = false;
+      await watcher;
+    }
+    if (doubleHolder.violation) {
+      assert.fail(`Two rows held the merge turn at once: ${JSON.stringify(doubleHolder.violation)}`);
+    }
   } else {
     const main = run(
       "final build",
@@ -316,7 +419,11 @@ try {
     const sawExclusive = await until(
       async () => {
         const s = await snapshot();
-        return s.some((p) => p.policy?.phase === "exclusive" && p.paths.includes("build:checkout"));
+        return s.some(
+          (p) =>
+            p.policy?.phase === "exclusive" &&
+            p.paths.some((x) => x === "build:checkout" || x.startsWith("build:checkout@")),
+        );
       },
       240000,
       "No exclusive stable-build state was ever observed",

@@ -12,18 +12,20 @@ export interface Participant {
   paths: string[];
   pathsTotal?: number;
   expiresInMs: number;
-  policy?: Policy & { scope: "project"; phase: "pending" | "exclusive" };
+  policy?: Policy & { scope: "worktree"; phase: "pending" | "exclusive" };
   reportedStatus?: { text: string; reference?: string; updatedAt: number; stale: boolean };
   waiting?: Wait;
+  turn?: { reason: string; since: number };
 }
 export interface Wait {
-  kind: "paths" | "project" | "exclusive";
+  kind: "paths" | "project" | "exclusive" | "merge";
   paths?: string[];
   since: number;
 }
 export const statusFreshMs = 600000;
 export const maxPaths = 256;
 export const pathByteLimit = 4096;
+export const buildKey = (tree: string) => (tree ? `build:checkout@${tree}` : "build:checkout");
 export interface Policy {
   mode: "work" | "stable-build";
   reason: string;
@@ -48,7 +50,11 @@ export type Operation =
   | "release"
   | "wait-mark"
   | "wait-clear"
-  | "sweep";
+  | "sweep"
+  | "turn"
+  | "turn-release"
+  | "turn-check"
+  | "relocate";
 export interface Reply {
   status:
     | "active"
@@ -72,12 +78,13 @@ export interface Reply {
   statusDue?: boolean;
   pending?: string[];
   leaseMs?: number;
+  since?: number;
 }
 
 const transact = `
 local key, op, id, token, label, ttl = KEYS[1], unpack(ARGV,1,5)
-local function answer(status, sessions, owner, path, reason, ownerLabel, statusDue, pending, lease, released)
-  return cjson.encode({status=status, sessions=sessions, owner=owner, path=path, reason=reason, label=ownerLabel,statusDue=statusDue,pending=pending,leaseMs=lease,released=released})
+local function answer(status, sessions, owner, path, reason, ownerLabel, statusDue, pending, lease, released, since)
+  return cjson.encode({status=status, sessions=sessions, owner=owner, path=path, reason=reason, label=ownerLabel,statusDue=statusDue,pending=pending,leaseMs=lease,released=released,since=since})
 end
 local function nowMs()
   local time=redis.call('TIME')
@@ -124,6 +131,10 @@ if op=='veto' then
   if self and self.policy and self.policy.request==ARGV[6] then return answer('ok') end
   return answer('lost')
 end
+if op=='turn-check' then
+  if not self or not self.turn then return answer('lost') end
+  return answer('ok',nil,nil,nil,self.turn.reason,nil,nil,nil,nil,nil,self.turn.since)
+end
 if not self and op~='join' and op~='parallel' and op~='who' then return answer('lost') end
 if op=='status' then
   if self.state~='active' then return answer('waiting') end
@@ -152,24 +163,28 @@ if self and self.projectWaitUntil and (op=='parallel' or op=='claim' or op=='sta
 end
 local paths={}
 local call=ARGV[6]
-for i=10,#ARGV do paths[ARGV[i]]=true end
+local tree=ARGV[10]
+local slot='build:checkout'..(tree~='' and '@'..tree or '')
+local function same(row) local t=row.tree or '' return tree=='' or t=='' or t==tree end
+for i=11,#ARGV do paths[ARGV[i]]=true end
 local override=self and self.policy and self.policy.phase=='exclusive' and self.policy.mode=='work'
 local peers={}
-local gate, gateOwner, gateLabel, draining, drainingLabel
+local gate, gateOwner, gateLabel, draining, drainingLabel, turnOwner, turnLabel, turnReason, turnSince
 local now=(op=='project-probe' or op=='who' or call=='status-reminder') and nowMs() or 0
 local hasActivePeer=false
 local function statusStale(report)
   return not report or now-report.updatedAt>=${statusFreshMs}
 end
-if op=='who' or op=='join' or op=='parallel' or op=='exclusive' or op=='claim' or op=='stage' or op=='probe' or op=='project-probe' then
+if op=='who' or op=='join' or op=='parallel' or op=='exclusive' or op=='claim' or op=='stage' or op=='probe' or op=='project-probe' or op=='turn' then
   local rows=redis.call('HGETALL',key)
   for i=1,#rows,2 do
     local p=normalize(cjson.decode(rows[i+1]))
-    if p.policy then gate=p.policy; gateOwner=rows[i]; gateLabel=p.label end
-    if (op=='exclusive' or op=='who') and (hasWork(p) or (p.kept['build:checkout'] and not (rows[i]==id and p.policy and p.policy.phase=='exclusive'))) then draining, drainingLabel = rows[i], p.label end
+    if p.policy and same(p) then gate=p.policy; gateOwner=rows[i]; gateLabel=p.label end
+    if p.turn then turnOwner, turnLabel, turnReason, turnSince = rows[i], p.label, p.turn.reason, p.turn.since end
+    if (op=='exclusive' or op=='who') and same(p) and (hasWork(p) or (p.kept[slot] and not (rows[i]==id and p.policy and p.policy.phase=='exclusive'))) then draining, drainingLabel = rows[i], p.label end
     if op=='who' or (rows[i]~=id and p.state=='active') then
       if rows[i]~=id and p.state=='active' then hasActivePeer=true end
-      if op=='project-probe' and (not p.projectWaitUntil or p.projectWaitUntil<=now or next(p.pending)) then
+      if op=='project-probe' and same(p) and (not p.projectWaitUntil or p.projectWaitUntil<=now or next(p.pending)) then
         table.insert(peers,{id=rows[i],label=p.label})
       end
       if op=='claim' or op=='stage' or op=='probe' then
@@ -179,7 +194,7 @@ if op=='who' or op=='join' or op=='parallel' or op=='exclusive' or op=='claim' o
         if op=='probe' and not next(paths) and #p.paths>0 and not override then
           return answer('conflict',nil,rows[i],p.paths[1],nil,p.label)
         end
-      elseif op=='who' or op=='join' then
+      elseif op=='who' or (op=='join' and same(p)) then
         local report=op=='who' and p.reportedStatus or nil
         if report then report.stale=statusStale(report) end
         local shown={}
@@ -188,7 +203,8 @@ if op=='who' or op=='join' or op=='parallel' or op=='exclusive' or op=='claim' o
           pathsTotal=#p.paths,
           reportedStatus=report,
           waiting=p.waiting,
-          policy=p.policy and {scope='project',mode=p.policy.mode,reason=p.policy.reason,phase=p.policy.phase},
+          turn=p.turn,
+          policy=p.policy and same(p) and {scope='worktree',mode=p.policy.mode,reason=p.policy.reason,phase=p.policy.phase} or nil,
           expiresInMs=redis.call('HPTTL',key,'FIELDS',1,rows[i])[1]})
       end
     end
@@ -218,7 +234,32 @@ if op=='probe' then
   end
   return answer('ok')
 end
+if op=='turn' then
+  if turnOwner and turnOwner~=id then return answer('conflict',nil,turnOwner,nil,turnReason,turnLabel,nil,nil,nil,nil,turnSince) end
+  if self.state~='active' then return answer('waiting') end
+  local since=self.turn and self.turn.since or nowMs()
+  if not self.turn then self.turn={reason=ARGV[8],since=since} end
+  redis.call('HSET',key,id,cjson.encode(self))
+  redis.call('HPEXPIRE',key,ttl,'FIELDS',1,id)
+  return answer('ok',nil,nil,nil,self.turn.reason,nil,nil,nil,nil,nil,since)
+end
+if op=='turn-release' then
+  if not self.turn then return answer('lost') end
+  self.turn=nil
+  redis.call('HSET',key,id,cjson.encode(self))
+  redis.call('HPEXPIRE',key,ttl,'FIELDS',1,id)
+  return answer('released')
+end
+if op=='relocate' then
+  self.tree=tree
+  self.kept, self.keptOrder, self.paths, self.pending = {}, {}, {}, {}
+  self.policy, self.waiting, self.projectWaitUntil, self.projectWaitRequest = nil, nil, nil, nil
+  redis.call('HSET',key,id,cjson.encode(self))
+  redis.call('HPEXPIRE',key,ttl,'FIELDS',1,id)
+  return answer('ok')
+end
 self=self or {token=token,state='waiting',paths={},label=label,kept={},pending={}}
+self.tree=tree
 local function collect(set)
   local result={}
   for f in pairs(set) do table.insert(result,f) end
@@ -278,14 +319,14 @@ elseif op=='exclusive' then
   if not draining then self.policy.phase='exclusive' end
   status=self.policy.phase
   if status=='exclusive' then self.waiting=nil end
-  if status=='exclusive' and self.policy.mode=='stable-build' then keep(self,'build:checkout') end
+  if status=='exclusive' and self.policy.mode=='stable-build' then keep(self,slot) end
 elseif op=='share' then
   if not self.policy or self.policy.request~=call then return answer('lost') end
-  if self.policy.mode=='stable-build' and self.policy.phase=='exclusive' then self.kept['build:checkout']=nil end
+  if self.policy.mode=='stable-build' and self.policy.phase=='exclusive' then self.kept[slot]=nil end
   self.policy=nil
 elseif op=='claim' or op=='stage' then
   if gate and (gateOwner~=id or gate.phase=='pending' or
-    (gate.mode=='stable-build' and not paths['build:checkout'])) then return answer('read-only',nil,gateOwner,nil,gate.reason,gateLabel) end
+    (gate.mode=='stable-build' and not paths[slot])) then return answer('read-only',nil,gateOwner,nil,gate.reason,gateLabel) end
   if ARGV[9]~='' and (not gate or gateOwner~=id or gate.request~=ARGV[9] or gate.phase~='exclusive') then return answer('lost') end
   if self.state~='active' then return answer('waiting') end
   if op=='claim' then
@@ -350,6 +391,8 @@ export async function change(
   call = "",
   policy?: Policy,
   expected = "",
+  tree = "",
+  reason = "",
 ): Promise<Reply> {
   if (
     !Number.isSafeInteger(ttl) ||
@@ -372,8 +415,9 @@ export async function change(
     ttl,
     call,
     policy?.mode ?? "",
-    policy?.reason.slice(0, 160) ?? "",
+    policy?.reason.slice(0, 160) ?? reason.slice(0, 160),
     expected,
+    tree,
     ...paths,
   );
   const reply = JSON.parse(String(raw)) as Reply;
