@@ -31,13 +31,17 @@ openspec validate --all --strict
 - A behaviour change ships with an OpenSpec change in the same task, and the README sentence it makes untrue is fixed in the same task. Archive the change when done.
 - Prove a Lua or wiring change with a test that failed first. A green suite is not evidence for a change that only a real session can show: add or extend a scenario.
 - Before a commit, review the change twice on the same files and merge the findings: OCR in delegation mode (`ocr delegate preview`, then `ocr delegate rule`), then the `ponytail-review` skill. The steps are in skill `asc-development`.
-- Never commit or push unless the user asks in this conversation. Report the branch and offer. After every push, rebuild and reinstall the local plugin with `npm ci --ignore-scripts && npm run build`: the owner's OpenCode loads the plugin from this working tree, so pushed code (and any changed dependencies) is not running until the working tree is reinstalled and `dist/` is rebuilt.
+- Never commit or push unless the user asks in this conversation. Report the branch and offer. After every push, rebuild and reinstall the local plugin in the canonical checkout with `npm ci --ignore-scripts && npm run build`: the owner's OpenCode loads the plugin from the canonical checkout, so merged code (and any changed dependencies) is not running until that checkout is reinstalled and `dist/` is rebuilt. Never run that reinstall inside a task worktree.
 - Do not start live-model runs or subagents without the user's choice of model.
 - Verify on the user's own machine (macOS) by default. Run checks in a Linux container only when the change is Linux-specific, when CI failed on Linux, or when the user asks. Say which platform a result was observed on.
 - Tick a `tasks.md` box only after the check that proves it has passed. Never write a tasks file with boxes already ticked.
 - Write every model-facing output for a model that will misread it. A tool result must be readable in one way only: a session never sees itself listed as a peer, an empty project is said in words and never as a bare `[]`, and a row that only a lease keeps alive is not presented as a working agent. Prove each with a test that reads the result the way a model would (2026-12-04: `coord_who` returned the caller's own row as an `active` session, and a session took it for a working agent and stopped).
 - Leave no Docker containers, no OpenCode sessions and no temporary directories behind. Check `docker ps -a` for `agents-shared-context-*` after the managed tests and after any subagent that ran tests.
 - No absolute paths, internal hostnames or credentials in any tracked file. Do not quote a forbidden literal in prose either; describe it in words.
+
+## Parallel work
+
+Follows the global "Parallel work: one worktree per task". The default branch is `main`. Warm-up recipe: `npm ci --ignore-scripts` in the worktree; nothing else here is path-dependent, and Redis is external. Integration: the merge turn, a fast-forward push to `main`, then the reinstall in the canonical checkout described under Rules.
 
 ## Keep the skills current
 
