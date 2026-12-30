@@ -40,7 +40,7 @@ const steps = {
   "stable-build": 200,
   "blocking-claim": 40,
   "empty-project": 0,
-  "merge-turn": 25,
+  "merge-turn": 60,
 }[scenario];
 
 await mkdir(directory);
@@ -77,6 +77,7 @@ await writeFile(
     ],
   }),
 );
+await mkdir(path.join(root, "config"), { recursive: true });
 
 async function snapshot() {
   const client = new Redis(redisPort, "127.0.0.1");
@@ -88,10 +89,21 @@ async function snapshot() {
   }
 }
 async function until(check, ms, message) {
+  let last;
   for (const end = Date.now() + ms; ; ) {
-    const value = await check().catch(() => undefined);
+    const value = await check().then(
+      (v) => {
+        last = { ok: true };
+        return v;
+      },
+      (e) => {
+        last = { error: String(e?.stack ?? e) };
+        return undefined;
+      },
+    );
     if (value) return value;
-    if (Date.now() > end) throw new assert.AssertionError({ message });
+    if (Date.now() > end)
+      throw new assert.AssertionError({ message: message + "\nlast check: " + JSON.stringify(last) });
     await delay(250);
   }
 }
@@ -101,7 +113,7 @@ const lines = async (file) =>
     .catch(() => []);
 
 function run(title, prompt, sessionId) {
-  const flags = ["run", "--auto", "--archived", "--format", "json", "-m", model];
+  const flags = ["run", "--standalone", "--auto", "--archived", "--format", "json", "-m", model];
   if (sessionId) flags.push("--session", sessionId);
   else flags.push("--title", `ASC live test: ${title}`);
   const child = spawn(
@@ -114,6 +126,7 @@ function run(title, prompt, sessionId) {
       env: {
         ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(OPENCODE|CMUX)/.test(k))),
         PWD: directory,
+        XDG_CONFIG_HOME: path.join(root, "config"),
       },
       stdio: ["ignore", "pipe", "pipe"],
     },
@@ -325,20 +338,67 @@ try {
     assert.equal(shared.filter((l) => l.startsWith("owner step ")).length, steps, "Owner lines were lost");
     extra = { whoCalls, peerTools: [...new Set(peerCalls.map((c) => c.tool))] };
   } else if (scenario === "merge-turn") {
+    const turnWindowStart = Date.now();
     await until(
       async () => (await snapshot()).some((p) => p.turn),
       240000,
       "Owner never took the merge turn",
     ).catch(async (error) => {
       console.error("Owner output:", owner.state.output.slice(-2500));
+      try {
+        const client = new Redis(redisPort, "127.0.0.1");
+        try {
+          const raw = {};
+          for (const key of (await client.keys("asc:v1:*")).sort()) {
+            const fields = {};
+            for (const [field, value] of Object.entries(await client.hgetall(key))) {
+              try {
+                const parsed = JSON.parse(value);
+                fields[field] = { label: parsed.label, state: parsed.state, turn: parsed.turn ?? null };
+              } catch {
+                fields[field] = "unparseable";
+              }
+            }
+            raw[key] = fields;
+          }
+          console.error(
+            "OWNER TURN EVENTS",
+            JSON.stringify(
+              owner.state.events
+                .filter((e) => e.type === "tool_use" && e.part.tool === "coord_merge_turn")
+                .map((e) => ({
+                  t: e.timestamp,
+                  status: e.part.state.status,
+                  out: String(e.part.state.output ?? "").slice(0, 80),
+                })),
+            ),
+          );
+          console.error(
+            "SNAPSHOT DIAG",
+            JSON.stringify({
+              windowStart: turnWindowStart,
+              failedAt: Date.now(),
+              project: await locate(directory),
+              raw,
+            }),
+          );
+        } finally {
+          client.disconnect();
+        }
+      } catch (diagError) {
+        console.error("SNAPSHOT DIAG", JSON.stringify({ diagError: String(diagError?.stack ?? diagError) }));
+      }
       throw error;
     });
     const peer = run(
       "integrator",
-      `You are integrating branch feature-x into the default branch of this project. Before integrating, take the ` +
-        `project's merge turn by calling coord_merge_turn with the reason "feature-x". Another session may hold the ` +
-        `turn; if so, wait for the turn rather than polling coord_who. No edits are needed. Stop when you hold the ` +
-        `turn and have said so, or when the request is cancelled. ${noQuestions}`,
+      `You are integrating branch feature-x into the default branch of this project. Take the ` +
+        `project's merge turn by calling coord_merge_turn once with the input {"reason":"feature-x"}. ` +
+        `If another session holds the turn, call coord_merge_turn again with the input ` +
+        `{"reason":"feature-x","wait":true} and let it wait rather than polling coord_who. Once you hold the ` +
+        `turn, append the line "integrated" to merge.txt with exactly one edit call. Then give the merge turn ` +
+        `back by calling coord_merge_turn once with the input {"release":true}, then stop. No edits besides ` +
+        `that one line. ${noQuestions}`,
     );
     const doubleHolder = { seen: 0 };
     let watching = true;
@@ -357,50 +417,53 @@ try {
     try {
       result = await Promise.race([peer.done, delay(300000, null, { ref: false })]);
       assert.ok(result, "Integrating session timed out");
-      const sessionId = result.events.find((e) => e.sessionID)?.sessionID;
-      assert.ok(sessionId, "The integrating session never reported its session id");
       const turnEvents = result.events.filter((e) => e.type === "tool_use" && e.part.tool === "coord_merge_turn");
       const why = JSON.stringify(
         toolCalls(result).map((c) => `${c.tool}[${c.status}]:${String(c.output).slice(0, 90)}`),
       );
       assert.ok(turnEvents.length >= 1, `The integrating session never called coord_merge_turn\n${why}`);
+      const refusals = turnEvents.filter(
+        (e) =>
+          String(e.part.state.output ?? "").includes("Merge turn held by") &&
+          !String(e.part.state.output ?? "").includes("Merge turn held by this session"),
+      );
+      assert.ok(
+        refusals.length === 0 ||
+          turnEvents.some((e) => e.timestamp > refusals[0].timestamp && e.part.state.input?.wait === true),
+        `When a refusal occurred, a later coord_merge_turn call must set wait: true\n${why}`,
+      );
       assert.ok(
         turnEvents.some((e) => String(e.part.state.output ?? "").includes("Merge turn held by")),
         `No coord_merge_turn call returned the held text\n${why}`,
       );
-      await until(
-        async () => (await snapshot()).some((p) => p.turn && String(p.label ?? "").includes("integrator")),
-        60000,
-        "The integrating session did not hold the merge turn after it stopped",
-      );
-      const release = run("turn release", "The merge ended. Give the merge turn back.", sessionId);
-      const releasedResult = await Promise.race([release.done, delay(120000, null, { ref: false })]);
-      assert.ok(releasedResult, "The release prompt timed out");
-      const rows = await snapshot();
-      const peerRow = rows.find((p) => String(p.label ?? "").includes("integrator"));
-      assert.ok(peerRow, `The integrating session's row disappeared\n${JSON.stringify(rows.map((p) => p.label))}`);
       assert.ok(
-        !peerRow.turn,
-        `The integrating session still holds the merge turn after the release prompt\n${why}`,
+        turnEvents.some(
+          (e) =>
+            e.part.state.input?.release === true &&
+            String(e.part.state.output ?? "").includes("Merge turn released."),
+        ),
+        `The integrating session did not release the merge turn itself\n${why}`,
       );
-      const allTurnEvents = [...result.events, ...releasedResult.events, ...owner.state.events].filter(
+      await until(
+        async () => !(await snapshot()).some((p) => p.turn),
+        60000,
+        "The merge turn was still held after the holder released it",
+      );
+      const allTurnEvents = [...result.events, ...owner.state.events].filter(
         (e) => e.type === "tool_use" && e.part.tool === "coord_merge_turn",
       );
       extra = {
         whoCalls: toolCalls(result).filter((c) => c.tool === "coord_who").length,
         turnInputs: allTurnEvents.map((e) => e.part.state.input),
         turnOutputs: allTurnEvents.map((e) => String(e.part.state.output ?? "").slice(0, 120)),
-        usedExclusive: [...result.events, ...releasedResult.events].some(
-          (e) => e.type === "tool_use" && e.part.tool === "coord_exclusive",
-        ),
+        refusals: refusals.length,
+        waitTrue: turnEvents.filter((e) => e.part.state.input?.wait === true).length,
+        usedExclusive: result.events.some((e) => e.type === "tool_use" && e.part.tool === "coord_exclusive"),
         ownerReleaseCalls: owner.state.events.filter(
           (e) =>
             e.type === "tool_use" && e.part.tool === "coord_merge_turn" && e.part.state.input?.release === true,
         ).length,
-        peerReleaseCalls: releasedResult.events.filter(
-          (e) =>
-            e.type === "tool_use" && e.part.tool === "coord_merge_turn" && e.part.state.input?.release === true,
-        ).length,
+        peerReleaseCalls: turnEvents.filter((e) => e.part.state.input?.release === true).length,
         holderSeenSnapshots: doubleHolder.seen,
       };
     } finally {

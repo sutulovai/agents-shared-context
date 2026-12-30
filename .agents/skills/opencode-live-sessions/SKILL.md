@@ -30,14 +30,14 @@ In a shell, `cd` into the project first so that `PWD` is right. The first sympto
 
 ## Flags
 
-| Flag             | Effect                                                                                                          |
-| ---------------- | --------------------------------------------------------------------------------------------------------------- |
-| `--standalone`   | Private server. No access to the user's configured providers. Use it with a scripted model endpoint.            |
-| `--server <url>` | A private server started with `opencode serve --hostname 127.0.0.1 --port <n>`; set `OPENCODE_PASSWORD` for it. |
-| neither          | The shared background service, with the user's providers and global configuration.                              |
-| `--auto`         | Approves permissions that are not explicitly denied. An explicit `deny` rule still applies.                     |
-| `--archived`     | Keeps the session out of the session list. Use it for test sessions.                                            |
-| `--format json`  | One event per line on stdout.                                                                                   |
+| Flag             | Effect                                                                                                           |
+| ---------------- | ---------------------------------------------------------------------------------------------------------------- |
+| `--standalone`   | Private server instead of the background service. Still uses the user's data directory and stored provider auth. |
+| `--server <url>` | A private server started with `opencode serve --hostname 127.0.0.1 --port <n>`; set `OPENCODE_PASSWORD` for it.  |
+| neither          | The shared background service, with the user's providers and global configuration.                               |
+| `--auto`         | Approves permissions that are not explicitly denied. An explicit `deny` rule still applies.                      |
+| `--archived`     | Keeps the session out of the session list. Use it for test sessions.                                             |
+| `--format json`  | One event per line on stdout.                                                                                    |
 
 Pass a prompt that expects an interactive user only when a person can answer. `Do not ask questions` makes a model bypass a gate that works by asking, and the run then looks like a plugin defect. Prompts for a helper session should say what to stop on: "stop only when an error contains `Conflict` or `Read-only`", not "stop on any rejection", because a tool's own validation error is also a rejection.
 

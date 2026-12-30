@@ -16,7 +16,7 @@
 - [x] 2.2 Child wiring tests: admission under `join: "ask"` with a cross-tree peer, veto and wait scoping, `coord_merge_turn` results, the lost-turn notice, the wording.
 - [x] 2.3 Wait test: `coord_wait` without paths completes while a peer of another worktree is active; the `merge` wait record is written and cleared.
 - [x] 2.4 Acceptance scenario `worktrees` in `test/acceptance.mjs`: an edit in one linked worktree is admitted while the other holds `work` exclusivity, and the merge turn passes between the two sessions.
-- [ ] 2.5 Live scenario `merge-turn` in `test/live.mjs`: a model refused the turn takes `wait: true` and a holder releases with `coord_merge_turn`; the single live run did not reach the session under test (the helper model substituted `coord_exclusive` for the turn).
+- [x] 2.5 Live scenario `merge-turn` in `test/live.mjs`: a model refused the turn takes `wait: true` and a holder releases with `coord_merge_turn`.
 
 ## 3. Docs and gates
 
